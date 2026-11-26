@@ -84,6 +84,27 @@ struct PerfProfile
     std::vector<PerfProfileEntry> entries;
 };
 
+//! Reaches constants a layer owns itself rather than through @ref LayerInfo::blobs.
+class OwnedConstWeights
+{
+public:
+    virtual ~OwnedConstWeights() {}
+
+    virtual int constWeightCount() const = 0;
+
+    //! Empty when the constant survives only in a packed layout.
+    virtual Mat constWeight(int index) const = 0;
+
+    //! False when the layer does not own that index; a rejected call changes nothing.
+    virtual bool setConstWeight(int index, const Mat& m) = 0;
+};
+
+/** @brief Reads one initializer back out of an ONNX file. Defined in onnx/onnx_importer2.cpp.
+ *
+ * Empty when @p initializerName is not an initializer of the model's main graph.
+ */
+Mat readOnnxInitializer(const std::string& modelFileName, const std::string& initializerName);
+
 // NB: Implementation is divided between of multiple .cpp files
 struct Net::Impl : public detail::NetImplBase
 {
@@ -122,6 +143,11 @@ struct Net::Impl : public detail::NetImplBase
     std::vector<int64> layersTimings;
 
     std::string modelFileName;
+    // Name each constant carries in the model file, for re-reading one a layer has repacked.
+    // Deduplicated constants share an Arg, which requires equal bytes, so the first name wins.
+    std::map<int, std::string> constArgNames;
+    // Constants a layer took over, in the order getParam()/setParam() number them.
+    std::map<std::string, std::vector<Arg> > layerConstArgs;
     // Why an importer gave up on the model; empty for every net that loaded.
     std::string importFailure;
     ModelFormat modelFormat;
@@ -261,6 +287,12 @@ struct Net::Impl : public detail::NetImplBase
     void setInputShape(const String& inputName, const MatShape& shape);
     virtual void setInput(InputArray blob, const String& name, double scalefactor, const Scalar& mean);
     Mat getParam(int layer, int numParam) const;
+    //! Empty when @p arg was not read from the model file. Throws for a net loaded from a buffer.
+    Mat reloadConstArg(Arg arg) const;
+    //! Whether getParam() could still re-read @p numParam of @p layerName from the model file.
+    bool canReloadParam(const std::string& layerName, int numParam) const;
+    //! @p numParam < 0 invalidates every param, for a rewrite that touched all of them.
+    void markLayerWeightsChanged(const Ptr<LayerInfo>& layer, int numParam = -1);
     void setParam(int layer, int numParam, const Mat& blob);
     void setParam(const std::string& outputTensorName, int numParam, const Mat& blob);
     std::vector<Ptr<Layer>> getLayerInputs(int layerId) const;

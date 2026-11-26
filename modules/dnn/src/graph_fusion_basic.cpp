@@ -249,6 +249,9 @@ struct FuseBNPass
                 if (bn_idx >= 0 && usecounts[conv_inp0.idx] == 1) {
                     BatchNorm2Layer* bn = dynamic_cast<BatchNorm2Layer*>(newprog[bn_idx].get());
                     if (bn && fuseForward(conv, bn)) {
+                        // The fold rewrote the weights and bias, so the model file no longer
+                        // describes them and getParam() must stop falling back to it.
+                        netimpl->markLayerWeightsChanged(layer);
                         Arg bn_inp0 = bn->inputs[0];
                         layer_ptr->inputs[0] = bn_inp0;
                         usecounts[conv_inp0.idx] = 0;

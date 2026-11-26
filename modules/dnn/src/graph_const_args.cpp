@@ -69,6 +69,7 @@ struct ConstArgs
             ConvTranspose2Layer* deconv = dynamic_cast<ConvTranspose2Layer*>(layer_ptr);
             BatchNorm2Layer* bn = dynamic_cast<BatchNorm2Layer*>(layer_ptr);
             ChannelsPReLULayer* prelu = dynamic_cast<ChannelsPReLULayer*>(layer_ptr);
+            OwnedConstWeights* owner = dynamic_cast<OwnedConstWeights*>(layer_ptr);
             //ActivationLayer* activ = dynamic_cast<ActivationLayer*>(layer_ptr);
 
             if (tail_const) {
@@ -93,6 +94,14 @@ struct ConstArgs
                     prelu->setSlope(netimpl->__tensors__[inputs[1].idx]);
                     prelu->inputs.resize(1);
                     unuse_tail = true;
+                } else if (owner) {
+                    bool taken = true;
+                    for (j = 1; j < ninputs && taken; j++)
+                        taken = owner->setConstWeight((int)j - 1, netimpl->__tensors__[inputs[j]]);
+                    if (taken) {
+                        layer_ptr->inputs.resize(1);
+                        unuse_tail = true;
+                    }
                 }/* else if (activ && dynamic_cast<ReLU6Layer>(activ)) {
                     // [TODO] ...
                     unuse_tail = true;
@@ -100,6 +109,8 @@ struct ConstArgs
             }
 
             if (unuse_tail) {
+                if (!layer->name.empty())
+                    netimpl->layerConstArgs[layer->name] = saved_tail_inputs;
                 for (Arg inp: saved_tail_inputs)
                     unuse(inp);
             }
