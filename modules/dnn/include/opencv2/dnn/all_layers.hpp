@@ -406,7 +406,6 @@ CV__DNN_INLINE_NS_BEGIN
         bool per_channel = true;
         bool input_is_u8 = false;
         bool float_input = false; // accept FP32 NCHW and quantize+interleave internally
-        // blobs[0] = quantized weights, blobs[1] = fused bias, blobs[2] = output multiplier
         Mat weights, bias, outputMultiplier;
     };
 

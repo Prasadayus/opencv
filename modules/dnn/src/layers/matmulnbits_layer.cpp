@@ -5,6 +5,7 @@
 // Third party copyrights are property of their respective owners.
 
 #include "../precomp.hpp"
+#include "../net_impl.hpp"
 
 #include <opencv2/dnn/shape_utils.hpp>
 #include <opencv2/core/hal/intrin.hpp>
@@ -16,8 +17,10 @@
 
 namespace cv { namespace dnn {
 
-class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer {
+class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer, public OwnedConstWeights {
  public:
+    Mat packedWeights, scales;
+
     MatMulNBitsLayerImpl(const LayerParams& params) {
         setParamsFrom(params);
 
@@ -30,6 +33,24 @@ class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer {
                  "DNN/MatMulNBits: only 4/8-bit weights are supported");
         CV_Check(block_size, block_size > 0 && (block_size * bits) % 8 == 0,
                  "DNN/MatMulNBits: block_size*bits must be a positive multiple of 8");
+
+        for (size_t i = 0; i < blobs.size() && i < 2; i++)
+            takeConst(static_cast<int>(i), blobs[i]);
+    }
+
+    int constWeightCount() const CV_OVERRIDE {
+        return packedWeights.empty() ? 0 : (scales.empty() ? 1 : 2);
+    }
+
+    Mat constWeight(int index) const CV_OVERRIDE {
+        return index == 0 ? packedWeights : (index == 1 ? scales : Mat());
+    }
+
+    bool setConstWeight(int index, const Mat& m) CV_OVERRIDE {
+        if (index != 0 && index != 1)
+            return false;
+        takeConst(index, m);
+        return true;
     }
 
     virtual bool supportBackend(int backendId) CV_OVERRIDE {
@@ -40,20 +61,8 @@ class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer {
                                  const int,
                                  std::vector<MatShape> &outputs,
                                  std::vector<MatShape> &internals) const CV_OVERRIDE {
-        CV_CheckEQ(inputs.size(), static_cast<size_t>(1),
-                   "DNN/MatMulNBits: expected a single activation input; weights and scales must be constants");
-        CV_CheckEQ(blobs.size(), static_cast<size_t>(2),
-                   "DNN/MatMulNBits: expected packed weights and scales as constant blobs");
-
-        const int n_blk = (K + block_size - 1) / block_size;   // ceil: K need not divide block_size; last block may be partial
-        CV_CheckEQ(static_cast<int>(blobs[0].total()), N * n_blk * (block_size * bits / 8),
-                   "DNN/MatMulNBits: packed weight size mismatch");
-        CV_CheckEQ(static_cast<int>(blobs[1].total()), N * n_blk,
-                   "DNN/MatMulNBits: scales size mismatch");
-        CV_CheckType(blobs[0].type(), blobs[0].type() == CV_8U,
-                     "DNN/MatMulNBits: packed weights must be CV_8U; int32-packed weights are not supported");
-        CV_CheckType(blobs[1].type(), blobs[1].type() == CV_32F,
-                     "DNN/MatMulNBits: scales must be CV_32F");
+        CV_CheckEQ(static_cast<int>(inputs.size()) + constWeightCount(), 3,
+                   "DNN/MatMulNBits: expected A, packed weights and scales");
 
         MatShape shape_A = inputs[0];
         CV_CheckGE(shape_A.size(), static_cast<size_t>(1), "DNN/MatMulNBits: invalid shape of input A");
@@ -71,7 +80,8 @@ class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer {
                   const int requiredInternals,
                   std::vector<MatType>& outputs,
                   std::vector<MatType>& internals) const CV_OVERRIDE {
-        CV_CheckEQ(inputs.size(), static_cast<size_t>(1), "DNN/MatMulNBits: expected a single activation input");
+        CV_CheckEQ(static_cast<int>(inputs.size()) + constWeightCount(), 3,
+                   "DNN/MatMulNBits: expected A, packed weights and scales");
         CV_CheckType(inputs[0], inputs[0] == CV_32F, "DNN/MatMulNBits: activation must be CV_32F");
         outputs.assign(requiredOutputs, CV_32F);
         internals.assign(requiredInternals, MatType(-1));
@@ -157,8 +167,7 @@ class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer {
         outputs_arr.getMatVector(outputs);
 
         const Mat& A = inputs[0];
-        const Mat& B = blobs[0];        // packed weights, uint8 [N, n_blk, block_size*bits/8]
-        const Mat& scales = blobs[1];   // fp32 [N, n_blk]
+        const Mat& B = packedWeights;   // uint8 [N, n_blk, block_size*bits/8]
         Mat& Y = outputs[0];
 
         CV_Assert(A.isContinuous() && Y.isContinuous());
@@ -166,6 +175,22 @@ class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer {
         switch (bits) {                 // bits ∈ {4,8} enforced in the constructor
             case 4:  runImpl<4>(A, B, scales, Y); break;
             default: runImpl<8>(A, B, scales, Y); break;
+        }
+    }
+
+ private:
+    void takeConst(int index, const Mat& m) {
+        const int n_blk = (K + block_size - 1) / block_size;  // ceil: the last block may be partial
+        if (index == 0) {
+            CV_CheckType(m.type(), m.type() == CV_8U,
+                         "DNN/MatMulNBits: packed weights must be CV_8U; int32-packed weights are not supported");
+            CV_CheckEQ(static_cast<int>(m.total()), N * n_blk * (block_size * bits / 8),
+                       "DNN/MatMulNBits: packed weight size mismatch");
+            packedWeights = m;
+        } else {
+            CV_CheckEQ(static_cast<int>(m.total()), N * n_blk,
+                       "DNN/MatMulNBits: scales size mismatch");
+            m.convertTo(scales, CV_32F);
         }
     }
 };

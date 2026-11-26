@@ -833,6 +833,57 @@ TEST(Fusion, BatchNormKeepsPerRowMul)
     checkBatchNormAbsorbs("batchnorm_mul_rows", 1);
 }
 
+static void checkQDQCollapses(const std::string& name, const char* fusedType,
+                              int quantizeLeft, int dequantizeLeft)
+{
+    Net net = readNetFromONNX(findDataFile("dnn/onnx/models/" + name + ".onnx"), ENGINE_OPENCV);
+    ASSERT_TRUE(net.getMainGraph());
+
+    net.setInput(blobFromNPY(findDataFile("dnn/onnx/data/input_" + name + ".npy")));
+    net.forward();
+
+    EXPECT_EQ(1, fusedCount(net, fusedType)) << name << ": the QDQ fusion did not fire";
+    EXPECT_EQ(quantizeLeft, fusedCount(net, "QuantizeLinear")) << name << ": QuantizeLinear count";
+    EXPECT_EQ(dequantizeLeft, fusedCount(net, "DequantizeLinear"))
+        << name << ": DequantizeLinear count";
+}
+
+TEST(Fusion, QuantizedConvCollapsesToConv2Int8)
+{
+    checkQDQCollapses("quantized_conv_int8_weights_qdq", "Conv2Int8", 0, 1);
+}
+
+TEST(Fusion, QuantizedMatMulCollapsesToMatMulInt8)
+{
+    checkQDQCollapses("quantized_matmul_int8_weights", "MatMulInt8", 1, 1);
+}
+
+TEST(Fusion, LayerNormSubgraphCollapses)
+{
+    Net net = readNetFromONNX(findDataFile("dnn/onnx/models/layer_norm_expanded.onnx"),
+                              ENGINE_OPENCV);
+    ASSERT_TRUE(net.getMainGraph());
+
+    net.setInput(blobFromNPY(findDataFile("dnn/onnx/data/input_layer_norm_expanded.npy")));
+    net.forward();
+
+    EXPECT_EQ(1, fusedCount(net, "LayerNormalization2")) << "the subgraph was not collapsed";
+    EXPECT_EQ(0, fusedCount(net, "Reduce2")) << "a ReduceMean survived the collapse";
+}
+
+TEST(Fusion, LayerNormNearMissIsNotCollapsed)
+{
+    Net net = readNetFromONNX(findDataFile("dnn/onnx/models/layer_norm_no_fusion.onnx"),
+                              ENGINE_OPENCV);
+    ASSERT_TRUE(net.getMainGraph());
+
+    net.setInput(blobFromNPY(findDataFile("dnn/onnx/data/input_layer_norm_no_fusion.npy")));
+    net.forward();
+
+    EXPECT_EQ(0, fusedCount(net, "LayerNormalization2")) << "a non-matching subgraph was collapsed";
+    EXPECT_GT(fusedCount(net, "Reduce2"), 0) << "the unfused subgraph lost its ReduceMean";
+}
+
 // ConvTranspose2d(8->16) -> Add(residual): the Add fuses into TransformLayout.
 TEST(Fusion, TransformLayoutAddFusedMatchesUnfusedComputation)
 {

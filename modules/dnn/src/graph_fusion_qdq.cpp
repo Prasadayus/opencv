@@ -31,6 +31,18 @@ struct ModelFusionQDQ
         }
     }
 
+    // A fused int8 layer keeps the only header of its quantized weight from here on. constArgs()
+    // releases a constant on a 1 -> 0 use-count transition, and with the DequantizeLinear gone this
+    // one recomputes to 0, so nothing there would ever free it.
+    void takeConstWeight(const std::string& layerName, Arg w_arg)
+    {
+        if (usecounts.at(w_arg.idx) == 1) {
+            netimpl->__tensors__[w_arg.idx] = Mat();
+            usecounts.at(w_arg.idx) = 0;
+        }
+        netimpl->layerConstArgs[layerName] = { w_arg };
+    }
+
     template<typename _LayerType> _LayerType*
     getLayer(std::vector<Ptr<LayerInfo> >& newprog, int op_idx) const
     {
@@ -664,6 +676,7 @@ struct ModelFusionQDQ
                                         newprog[dq_x_idx] = Ptr<LayerInfo>();
                                     }
                                     newprog[dq_w_idx] = Ptr<LayerInfo>();
+                                    takeConstWeight(cp.name, dq_w->inputs[0]);
                                     break;
                                 }
                             }
@@ -764,6 +777,7 @@ struct ModelFusionQDQ
                                     removed_args.push_back(mm_w);
                                     newprog[dq_x_idx] = Ptr<LayerInfo>();
                                     newprog[dq_w_idx] = Ptr<LayerInfo>();
+                                    takeConstWeight(fp.name, dq_w->inputs[0]);
                                     break;
                                 }
                             }
@@ -891,6 +905,7 @@ struct ModelFusionQDQ
                                             newprog[mm2_idx] = Ptr<LayerInfo>();
                                             newprog[dq_x_idx] = Ptr<LayerInfo>();
                                             newprog[dq_w_idx] = Ptr<LayerInfo>();
+                                            takeConstWeight(fp2.name, dq_w->inputs[0]);
                                             break;
                                         }
                                     }
@@ -1020,6 +1035,7 @@ struct ModelFusionQDQ
                                             removed_args.push_back(gemm_b);
                                             newprog[dq_a_idx] = Ptr<LayerInfo>();
                                             newprog[dq_b_idx] = Ptr<LayerInfo>();
+                                            takeConstWeight(gp.name, dq_b->inputs[0]);
                                             break;
                                         }
                                     }

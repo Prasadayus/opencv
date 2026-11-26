@@ -1845,11 +1845,7 @@ void ONNXImporter2::parseMatMulNBits(LayerParams& layerParams, const opencv_onnx
     CV_CheckTrue(net.isConstArg(node_inputs[1]) && net.isConstArg(node_inputs[2]),
                  "DNN/MatMulNBits: packed weights and scales must be constants");
 
-    layerParams.blobs.push_back(net.argTensor(node_inputs[1]));
-    Mat scales;
-    net.argTensor(node_inputs[2]).convertTo(scales, CV_32F);
-    layerParams.blobs.push_back(scales);
-    addLayer(layerParams, node_proto, 1);
+    addLayer(layerParams, node_proto);
 }
 
 void ONNXImporter2::parseConv(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto)

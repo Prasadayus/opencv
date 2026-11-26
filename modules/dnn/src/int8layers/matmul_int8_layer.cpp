@@ -15,7 +15,7 @@ namespace cv
 namespace dnn
 {
 
-class MatMulInt8LayerImpl CV_FINAL : public MatMulInt8Layer
+class MatMulInt8LayerImpl CV_FINAL : public MatMulInt8Layer, public OwnedConstWeights
 {
 public:
     enum { VEC_ALIGN = 32 };
@@ -58,21 +58,61 @@ public:
             CV_Assert(p.weights.dims >= 2 && (size_t)(innerSize * numOutput) == p.weights.total());
             CV_Assert((size_t)numOutput == p.bias.total());
 
-            blobs = { p.weights.clone(), p.bias.clone(), p.outputMultiplier.clone() };
-            weightsMat = blobs[0] = blobs[0].reshape(1, numOutput);
-            int vecsize = weightsMat.cols;
-            if (vecsize % VEC_ALIGN != 0)
-            {
-                int vecsize_aligned = (int)alignSize(vecsize, VEC_ALIGN);
-                Mat weightsBuf(weightsMat.rows, vecsize_aligned, weightsMat.type());
-                Mat wpadding = weightsBuf.colRange(vecsize, vecsize_aligned);
-                wpadding.setTo(Scalar::all(0));
-                weightsMat = weightsBuf.colRange(0, vecsize);
-                blobs[0].copyTo(weightsMat);
-            }
-            biasMat = blobs[1] = blobs[1].reshape(1, 1);
-            outputMultiplier = blobs[2];
+            packWeights(p.weights, numOutput);
+            biasMat = p.bias.clone().reshape(1, 1);
+            outputMultiplier = p.outputMultiplier.clone();
         }
+    }
+
+    // weightsMat is the [numOutput, innerSize] view the kernels take. An innerSize that is not a
+    // multiple of VEC_ALIGN makes it a window into a wider zero-filled buffer, because a vector
+    // load may run past the last column.
+    // The clone is load-bearing: fastGEMM1T loads whole weight rows with an aligned intrinsic.
+    void packWeights(const Mat& w, int numOutput)
+    {
+        weightsMat = w.clone().reshape(1, numOutput);
+        int vecsize = weightsMat.cols;
+        if (vecsize % VEC_ALIGN != 0)
+        {
+            int vecsize_aligned = (int)alignSize(vecsize, VEC_ALIGN);
+            Mat weightsBuf(weightsMat.rows, vecsize_aligned, weightsMat.type());
+            Mat wpadding = weightsBuf.colRange(vecsize, vecsize_aligned);
+            wpadding.setTo(Scalar::all(0));
+            Mat aligned = weightsBuf.colRange(0, vecsize);
+            weightsMat.copyTo(aligned);
+            weightsMat = aligned;
+        }
+    }
+
+    int constWeightCount() const CV_OVERRIDE
+    {
+        return weightsMat.empty() ? 0 : 3;
+    }
+
+    Mat constWeight(int index) const CV_OVERRIDE
+    {
+        // The weight is held transposed, and whether it was transposed at all depends on which
+        // QDQ pattern built the layer, so only the model file states the caller's layout.
+        return index == 1 ? biasMat : (index == 2 ? outputMultiplier : Mat());
+    }
+
+    bool setConstWeight(int index, const Mat& m) CV_OVERRIDE
+    {
+        if (index == 1)
+        {
+            if (m.type() != CV_32SC1 || m.total() != biasMat.total())
+                return false;
+            biasMat = m.clone().reshape(1, 1);
+            return true;
+        }
+        if (index == 2)
+        {
+            if (m.type() != CV_32FC1 || m.total() != outputMultiplier.total())
+                return false;
+            outputMultiplier = m.clone();
+            return true;
+        }
+        return false;
     }
 
     bool getMemoryShapes(const std::vector<MatShape> &inputs,
@@ -93,9 +133,9 @@ public:
             return false;
         }
         CV_CheckEQ(inputs.size(), (size_t)1, "");
-        CV_CheckEQ(blobs[0].dims, 2, "");
-        int numOut = blobs[0].size[0];
-        CV_Assert((size_t)numOut == blobs[1].total());
+        CV_CheckEQ(weightsMat.dims, 2, "");
+        int numOut = weightsMat.rows;
+        CV_Assert((size_t)numOut == biasMat.total());
 
         // Preserve all batch dimensions, replace last dim with num_output.
         // Input: [B1, B2, ..., M, K] → Output: [B1, B2, ..., M, num_output]
@@ -180,7 +220,7 @@ public:
         if (int32_output)
             return (int64)total(outputs[0]) * inputs[0][inputs[0].dims - 1];
         long flops = 0;
-        int innerSize = blobs[0].size[1];
+        int innerSize = weightsMat.cols;
         for (size_t i = 0; i < outputs.size(); i++) {
             flops += total(outputs[i]) * innerSize;
         }
