@@ -325,14 +325,6 @@ public:
         int32_output = params.get<bool>("int32_output", false);
 
         addResidual = false;
-
-        if (!blobs.empty()) {
-            CV_Assert(blobs.size() >= 3);
-            wshape0 = blobs[0].shape();
-            unpackedWeights = blobs[0];
-            biasInt32 = blobs[1];
-            outMultiplier = blobs[2];
-        }
     }
 
     Conv2Int8LayerImpl(const Conv2Int8Params& p)
@@ -432,6 +424,8 @@ public:
             inpshape = inpshape.toLayout(DATA_LAYOUT_BLOCK, C0);
         }
         CV_Assert(!int32_output || ninputs >= 2);
+        CV_CheckFalse(!int32_output && wshape0.empty(),
+                      "DNN/Conv2Int8: the requantizing form is built only from Conv2Int8Params");
         const MatShape& wshape = int32_output ? inpshapes[1] : wshape0;
         outshapes.assign(1, convInferShape(inpshape, wshape, emptyKernelShape,
                                            ngroups, strides, dilations,

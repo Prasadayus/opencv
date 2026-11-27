@@ -1624,14 +1624,6 @@ void ONNXImporter2::parseLSTM(LayerParams& layerParams, const opencv_onnx::NodeP
 void ONNXImporter2::parseGRU(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto)
 {
     layerParams.type = "GRU";
-
-    // W/R (and B if present) are usually const: let the layer transform them once.
-    bool const_weights = node_proto.input_size() >= 3 &&
-                         net.isConstArg(node_inputs[1]) && net.isConstArg(node_inputs[2]);
-    if (const_weights && node_proto.input_size() > 3 && !node_proto.input(3).empty())
-        const_weights = net.isConstArg(node_inputs[3]);
-    layerParams.set("const_weights", const_weights);
-
     addLayer(layerParams, node_proto);
 }
 

@@ -32,10 +32,6 @@ public:
         setParamsFrom(params);
         axis = axis0 = params.get<int>("axis", -1);
         epsilon = params.get<float>("epsilon", 1e-5f);
-        if (!blobs.empty())
-            constScale = blobs.front();
-        if (blobs.size() >= 2)
-            constBias = blobs.back();
     }
 
     int constWeightCount() const CV_OVERRIDE

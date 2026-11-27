@@ -1783,20 +1783,20 @@ TEST_P(Test_ONNX_layers, GRU)
     testONNXModels("gru", npy, 0, 0, false, false);
 }
 
-TEST_P(Test_ONNX_layers, GRU_cached_weights)
+TEST_P(Test_ONNX_layers, GRU_repeated_forward)
 {
-    Net net = readNetFromONNX(_tf("models/gru.onnx"), ENGINE_OPENCV);
+    Net net = readNetFromONNX(_tf("models/gru_no_h0.onnx"), ENGINE_OPENCV);
     ASSERT_FALSE(net.empty());
     net.setPreferableBackend(backend);
     net.setPreferableTarget(target);
 
-    const Mat inp = blobFromNPY(_tf("data/input_gru.npy"));
-    net.setInput(inp);
-    const Mat first = net.forward().clone();
-    normAssert(blobFromNPY(_tf("data/output_gru.npy")), first, "", default_l1, default_lInf);
-
-    net.setInput(inp);
-    normAssert(first, net.forward(), "the cached weights changed between forwards", 0, 0);
+    const Mat inp = blobFromNPY(_tf("data/input_gru_no_h0.npy"));
+    const Mat ref = blobFromNPY(_tf("data/output_gru_no_h0.npy"));
+    for (int i = 1; i <= 2; i++)
+    {
+        net.setInput(inp);
+        normAssert(ref, net.forward(), format("forward #%d", i).c_str(), default_l1, default_lInf);
+    }
 }
 
 TEST_P(Test_ONNX_layers, gru_cell_batchsize_50_seqlen_1)
@@ -4167,6 +4167,10 @@ TEST_P(Test_ONNX_layers, MatMulNBits) {
     testONNXModels("matmulnbits", npy, 1e-4, 1e-3);
     testONNXModels("matmulnbits_8bits", npy, 1e-4, 1e-3);
     testONNXModels("matmulnbits_partial_block", npy, 1e-4, 1e-3);   // K=34 not a multiple of block_size=16: partial last block + scalar SIMD tail
+}
+
+TEST_P(Test_ONNX_layers, MatMulNBits_ConstActivation) {
+    testONNXModels("matmulnbits_const_a", npy, 1e-4, 1e-3);
 }
 
 TEST_P(Test_ONNX_layers, MatMulNBits_ConstWeight_GetParam)

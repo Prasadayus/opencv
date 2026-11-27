@@ -33,9 +33,6 @@ class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer, public OwnedConst
                  "DNN/MatMulNBits: only 4/8-bit weights are supported");
         CV_Check(block_size, block_size > 0 && (block_size * bits) % 8 == 0,
                  "DNN/MatMulNBits: block_size*bits must be a positive multiple of 8");
-
-        for (size_t i = 0; i < blobs.size() && i < 2; i++)
-            takeConst(static_cast<int>(i), blobs[i]);
     }
 
     int constWeightCount() const CV_OVERRIDE {
@@ -167,31 +164,45 @@ class MatMulNBitsLayerImpl CV_FINAL : public MatMulNBitsLayer, public OwnedConst
         outputs_arr.getMatVector(outputs);
 
         const Mat& A = inputs[0];
-        const Mat& B = packedWeights;   // uint8 [N, n_blk, block_size*bits/8]
         Mat& Y = outputs[0];
+
+        // constFold() runs before constArgs(), so the weights can still be plain inputs here.
+        const bool owned = constWeightCount() == 2;
+        CV_CheckTrue(owned || inputs.size() == 3,
+                     "DNN/MatMulNBits: packed weights and scales must be constants");
+        const Mat B = owned ? packedWeights : checkedWeight(0, inputs[1]);
+        const Mat sc = owned ? scales : checkedWeight(1, inputs[2]);
 
         CV_Assert(A.isContinuous() && Y.isContinuous());
 
         switch (bits) {                 // bits ∈ {4,8} enforced in the constructor
-            case 4:  runImpl<4>(A, B, scales, Y); break;
-            default: runImpl<8>(A, B, scales, Y); break;
+            case 4:  runImpl<4>(A, B, sc, Y); break;
+            default: runImpl<8>(A, B, sc, Y); break;
         }
     }
 
  private:
-    void takeConst(int index, const Mat& m) {
+    Mat checkedWeight(int index, const Mat& m) const {
         const int n_blk = (K + block_size - 1) / block_size;  // ceil: the last block may be partial
         if (index == 0) {
             CV_CheckType(m.type(), m.type() == CV_8U,
                          "DNN/MatMulNBits: packed weights must be CV_8U; int32-packed weights are not supported");
             CV_CheckEQ(static_cast<int>(m.total()), N * n_blk * (block_size * bits / 8),
                        "DNN/MatMulNBits: packed weight size mismatch");
-            packedWeights = m;
-        } else {
-            CV_CheckEQ(static_cast<int>(m.total()), N * n_blk,
-                       "DNN/MatMulNBits: scales size mismatch");
-            m.convertTo(scales, CV_32F);
+            return m;
         }
+        CV_CheckEQ(static_cast<int>(m.total()), N * n_blk,
+                   "DNN/MatMulNBits: scales size mismatch");
+        Mat widened;
+        m.convertTo(widened, CV_32F);
+        return widened;
+    }
+
+    void takeConst(int index, const Mat& m) {
+        if (index == 0)
+            packedWeights = checkedWeight(0, m);
+        else
+            scales = checkedWeight(1, m);
     }
 };
 
