@@ -1789,6 +1789,22 @@ TEST_P(Test_ONNX_layers, GRU)
     testONNXModels("gru", npy, 0, 0, false, false);
 }
 
+TEST_P(Test_ONNX_layers, GRU_repeated_forward)
+{
+    Net net = readNetFromONNX(_tf("models/gru_no_h0.onnx"), ENGINE_OPENCV);
+    ASSERT_FALSE(net.empty());
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+
+    const Mat inp = blobFromNPY(_tf("data/input_gru_no_h0.npy"));
+    const Mat ref = blobFromNPY(_tf("data/output_gru_no_h0.npy"));
+    for (int i = 1; i <= 2; i++)
+    {
+        net.setInput(inp);
+        normAssert(ref, net.forward(), format("forward #%d", i).c_str(), default_l1, default_lInf);
+    }
+}
+
 TEST_P(Test_ONNX_layers, gru_cell_batchsize_50_seqlen_1)
 {
 #if defined(INF_ENGINE_RELEASE) && INF_ENGINE_VER_MAJOR_EQ(2022010000)
@@ -2051,6 +2067,40 @@ TEST_P(Test_ONNX_layers, Conv1d)
 TEST_P(Test_ONNX_layers, Conv1d_bias)
 {
     testONNXModels("conv1d_bias");
+}
+
+// constArgs() frees the graph copy of a constant weight, so getParam() answers from the model file.
+TEST_P(Test_ONNX_layers, Conv_ConstWeight_GetParam)
+{
+    Net net = readNetFromONNX(_tf("models/conv1d_bias.onnx"), ENGINE_OPENCV);
+    ASSERT_FALSE(net.empty());
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+
+    net.setInput(blobFromNPY(_tf("data/input_conv1d_bias.npy")));
+    net.forward();
+
+    int lid = -1;
+    const std::vector<String> names = net.getLayerNames();
+    for (size_t i = 0; i < names.size() && lid < 0; i++)
+    {
+        const int id = net.getLayerId(names[i]);
+        if (net.getLayer(id)->type == "Conv2")
+            lid = id;
+    }
+    ASSERT_GE(lid, 0);
+
+    EXPECT_TRUE(net.getLayer(lid)->blobs.empty());
+
+    // nn.Conv1d(3, 2, kernel_size=3): the filter is [2, 3, 3] and the bias [2].
+    const Mat w = net.getParam(lid, 0);
+    EXPECT_EQ(CV_32F, w.type());
+    EXPECT_EQ(3, w.dims);
+    EXPECT_EQ((size_t)18, w.total());
+
+    const Mat b = net.getParam(lid, 1);
+    EXPECT_EQ(CV_32F, b.type());
+    EXPECT_EQ((size_t)2, b.total());
 }
 
 TEST_P(Test_ONNX_layers, Conv1d_variable_weight)
@@ -2497,6 +2547,78 @@ TEST_P(Test_ONNX_layers, Quantized_Convolution)
     }
 }
 
+TEST_P(Test_ONNX_layers, Quantized_Convolution_ConstWeight_GetParam)
+{
+    if (backend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
+        applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_NGRAPH);
+
+    Net net = readNetFromONNX(_tf("models/quantized_conv_int8_weights_qdq.onnx"), ENGINE_OPENCV);
+    ASSERT_FALSE(net.empty());
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+
+    net.setInput(blobFromNPY(_tf("data/input_quantized_conv_int8_weights_qdq.npy")));
+    net.forward();
+
+    int lid = -1;
+    const std::vector<String> names = net.getLayerNames();
+    for (size_t i = 0; i < names.size() && lid < 0; i++)
+    {
+        const int id = net.getLayerId(names[i]);
+        if (net.getLayer(id)->type == "Conv2Int8")
+            lid = id;
+    }
+    ASSERT_GE(lid, 0);
+
+    EXPECT_TRUE(net.getLayer(lid)->blobs.empty());
+
+    // nn.Conv2d(3, 5, kernel_size=3): filter [5, 3, 3, 3], per-channel terms 5 long.
+    const Mat w = net.getParam(lid, 0);
+    EXPECT_EQ(CV_8S, w.type());
+    EXPECT_EQ(4, w.dims);
+    EXPECT_EQ((size_t)135, w.total());
+
+    EXPECT_EQ((size_t)5, net.getParam(lid, 1).total());
+    EXPECT_EQ((size_t)5, net.getParam(lid, 2).total());
+}
+
+TEST_P(Test_ONNX_layers, Quantized_Convolution_SetParam_AfterForward)
+{
+    if (backend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
+        applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_NGRAPH);
+
+    Net net = readNetFromONNX(_tf("models/quantized_conv_int8_weights_qdq.onnx"), ENGINE_OPENCV);
+    ASSERT_FALSE(net.empty());
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+
+    const Mat input = blobFromNPY(_tf("data/input_quantized_conv_int8_weights_qdq.npy"));
+    net.setInput(input);
+    const Mat before = net.forward().clone();
+
+    int lid = -1;
+    const std::vector<String> names = net.getLayerNames();
+    for (size_t i = 0; i < names.size() && lid < 0; i++)
+    {
+        const int id = net.getLayerId(names[i]);
+        if (net.getLayer(id)->type == "Conv2Int8")
+            lid = id;
+    }
+    ASSERT_GE(lid, 0);
+
+    Mat bias = net.getParam(lid, 1).clone();
+    ASSERT_EQ(CV_32S, bias.type());
+    ASSERT_GT(cv::norm(bias, NORM_INF), 0.0);
+    bias.setTo(Scalar::all(0));
+    net.setParam(lid, 1, bias);
+    EXPECT_EQ(0.0, cvtest::norm(net.getParam(lid, 1), bias, NORM_INF));
+
+    net.setInput(input);
+    const Mat after = net.forward();
+    ASSERT_EQ(before.size, after.size);
+    EXPECT_GT(cvtest::norm(before, after, NORM_INF), 0.0);
+}
+
 TEST_P(Test_ONNX_layers, ConvInteger)
 {
     if (backend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
@@ -2567,6 +2689,37 @@ TEST_P(Test_ONNX_layers, Quantized_MatMul)
     testONNXModels("quantized_matmul_per_channel_weights", npy, 0.06, 0.22);
 }
 
+TEST_P(Test_ONNX_layers, Quantized_MatMul_ConstWeight_GetParam)
+{
+    Net net = readNetFromONNX(_tf("models/quantized_matmul_int8_weights.onnx"), ENGINE_OPENCV);
+    ASSERT_FALSE(net.empty());
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+
+    net.setInput(blobFromNPY(_tf("data/input_quantized_matmul_int8_weights.npy")));
+    net.forward();
+
+    int lid = -1;
+    const std::vector<String> names = net.getLayerNames();
+    for (size_t i = 0; i < names.size() && lid < 0; i++)
+    {
+        const int id = net.getLayerId(names[i]);
+        if (net.getLayer(id)->type == "MatMulInt8")
+            lid = id;
+    }
+    ASSERT_GE(lid, 0);
+
+    EXPECT_TRUE(net.getLayer(lid)->blobs.empty());
+
+    // nn.Linear(3, 4): 12 weights, and the per-channel terms are num_output long.
+    const Mat w = net.getParam(lid, 0);
+    EXPECT_EQ(CV_8S, w.type());
+    EXPECT_EQ((size_t)12, w.total());
+
+    EXPECT_EQ((size_t)4, net.getParam(lid, 1).total());
+    EXPECT_EQ((size_t)4, net.getParam(lid, 2).total());
+}
+
 TEST_P(Test_ONNX_layers, Quantized_Gemm)
 {
     testONNXModels("quantized_gemm", npy);
@@ -2580,6 +2733,37 @@ TEST_P(Test_ONNX_layers, Gemm_External_Data)
 TEST_P(Test_ONNX_layers, LayerNorm_External_Data)
 {
     testONNXModels("layer_norm_external_data", npy);
+}
+
+TEST_P(Test_ONNX_layers, LayerNorm_ConstWeight_GetParam)
+{
+    Net net = readNetFromONNX(_tf("models/layer_norm_external_data.onnx"), ENGINE_OPENCV);
+    ASSERT_FALSE(net.empty());
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+
+    net.setInput(blobFromNPY(_tf("data/input_layer_norm_external_data.npy")));
+    net.forward();
+
+    int lid = -1;
+    const std::vector<String> names = net.getLayerNames();
+    for (size_t i = 0; i < names.size() && lid < 0; i++)
+    {
+        const int id = net.getLayerId(names[i]);
+        if (net.getLayer(id)->type == "LayerNormalization2")
+            lid = id;
+    }
+    ASSERT_GE(lid, 0);
+
+    EXPECT_TRUE(net.getLayer(lid)->blobs.empty());
+
+    const Mat scale = net.getParam(lid, 0);
+    EXPECT_EQ((size_t)4, scale.total());
+    EXPECT_EQ(CV_32F, scale.type());
+
+    const Mat bias = net.getParam(lid, 1);
+    EXPECT_EQ((size_t)4, bias.total());
+    EXPECT_EQ(CV_32F, bias.type());
 }
 
 // ENGINE_ORT registers the file for ONNX Runtime without parsing it, so neither the mapping
@@ -3889,6 +4073,10 @@ TEST_P(Test_ONNX_layers, SDPA_CrossAttention) {
     testSDPAModel("sdpa_cross_attention", 1e-4, 5e-4);
 }
 
+TEST_P(Test_ONNX_layers, RotaryEmbedding) {
+    testONNXModels("rotary_embedding", npy, 1e-5, 1e-4);
+}
+
 TEST_P(Test_ONNX_layers, PyTorchUnflatten){
     testONNXModels("unflatten");
 }
@@ -3985,6 +4173,42 @@ TEST_P(Test_ONNX_layers, MatMulNBits) {
     testONNXModels("matmulnbits", npy, 1e-4, 1e-3);
     testONNXModels("matmulnbits_8bits", npy, 1e-4, 1e-3);
     testONNXModels("matmulnbits_partial_block", npy, 1e-4, 1e-3);   // K=34 not a multiple of block_size=16: partial last block + scalar SIMD tail
+}
+
+TEST_P(Test_ONNX_layers, MatMulNBits_ConstActivation) {
+    testONNXModels("matmulnbits_const_a", npy, 1e-4, 1e-3);
+}
+
+TEST_P(Test_ONNX_layers, MatMulNBits_ConstWeight_GetParam)
+{
+    Net net = readNetFromONNX(_tf("models/matmulnbits.onnx"), ENGINE_OPENCV);
+    ASSERT_FALSE(net.empty());
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+
+    net.setInput(blobFromNPY(_tf("data/input_matmulnbits.npy")));
+    net.forward();
+
+    int lid = -1;
+    const std::vector<String> names = net.getLayerNames();
+    for (size_t i = 0; i < names.size() && lid < 0; i++)
+    {
+        const int id = net.getLayerId(names[i]);
+        if (net.getLayer(id)->type == "MatMulNBits")
+            lid = id;
+    }
+    ASSERT_GE(lid, 0);
+
+    EXPECT_TRUE(net.getLayer(lid)->blobs.empty());
+
+    // K=32, N=4, bits=4, block_size=16: two blocks of eight packed bytes per output column.
+    const Mat packed = net.getParam(lid, 0);
+    EXPECT_EQ((size_t)64, packed.total());
+    EXPECT_EQ(CV_8U, packed.type());
+
+    const Mat scales = net.getParam(lid, 1);
+    EXPECT_EQ((size_t)8, scales.total());
+    EXPECT_EQ(CV_32F, scales.type());
 }
 
 TEST_P(Test_ONNX_layers, ClipDivSharedConstant) {

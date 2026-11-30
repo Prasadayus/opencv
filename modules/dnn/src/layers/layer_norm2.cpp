@@ -21,16 +21,38 @@ namespace dnn {
 // Spec: https://onnx.ai/onnx/operators/onnx__LayerNormalization.html
 // Supported opsets: 17
 
-class LayerNorm2LayerImpl CV_FINAL : public LayerNorm2Layer
+class LayerNorm2LayerImpl CV_FINAL : public LayerNorm2Layer, public OwnedConstWeights
 {
 public:
     int axis0;
+    Mat constScale, constBias;
 
     LayerNorm2LayerImpl(const LayerParams& params)
     {
         setParamsFrom(params);
         axis = axis0 = params.get<int>("axis", -1);
         epsilon = params.get<float>("epsilon", 1e-5f);
+    }
+
+    int constWeightCount() const CV_OVERRIDE
+    {
+        return constScale.empty() ? 0 : (constBias.empty() ? 1 : 2);
+    }
+
+    Mat constWeight(int index) const CV_OVERRIDE
+    {
+        return index == 0 ? constScale : (index == 1 ? constBias : Mat());
+    }
+
+    bool setConstWeight(int index, const Mat& m) CV_OVERRIDE
+    {
+        if (index == 0)
+            constScale = m;
+        else if (index == 1)
+            constBias = m;
+        else
+            return false;
+        return true;
     }
 
     virtual bool supportBackend(int backendId) CV_OVERRIDE
@@ -41,9 +63,10 @@ public:
             Net::Impl* netimpl_ = getNetImpl(this);
             if (!netimpl_ || inputs.empty() || outputs.size() != 1)
                 return false;
-            // weights are either all constant blobs or all runtime inputs
-            const bool constWeights = inputs.size() == 1 && (blobs.size() == 1 || blobs.size() == 2);
-            const bool inputWeights = blobs.empty() && (inputs.size() == 2 || inputs.size() == 3);
+            // weights are either all constant or all runtime inputs
+            const int nconst = constWeightCount();
+            const bool constWeights = inputs.size() == 1 && (nconst == 1 || nconst == 2);
+            const bool inputWeights = nconst == 0 && (inputs.size() == 2 || inputs.size() == 3);
             if (!constWeights && !inputWeights)
                 return false;
             // an intermediate arg has no type until the first forward; refuse only a known non-float one
@@ -52,8 +75,8 @@ public:
                 if (t >= 0 && t != CV_32F)
                     return false;
             }
-            for (const Mat& b : blobs)
-                if (b.type() != CV_32F)
+            for (int i = 0; i < nconst; i++)
+                if (constWeight(i).type() != CV_32F)
                     return false;
             return true;
         }
@@ -71,9 +94,9 @@ public:
         const int axis_ = normalize_axis(axis0, inpShape.dims);
         const size_t loops = static_cast<size_t>(total(inpShape, 0, axis_));
 
-        // a single blob is the scale only; do not reuse it as the bias
-        const Mat scale = blobs.empty() ? Mat() : blobs.front();
-        const Mat bias = blobs.size() >= 2 ? blobs.back() : Mat();
+        // a single constant is the scale only; do not reuse it as the bias
+        const Mat scale = constScale;
+        const Mat bias = constBias;
 
         return make_cuda_node<cuda4dnn::LayerNormOp>(preferableTarget, std::move(context->stream),
                                                      scale, bias, axis_, epsilon, loops);
@@ -88,14 +111,14 @@ public:
         int noutputs = std::max(requiredOutputs > 0 ? requiredOutputs : (int)this->outputs.size(), 1);
         CV_Assert(noutputs >= 1 && noutputs <= 3);
 
-        int num_inputs = inputs.size() + blobs.size();
+        int num_inputs = inputs.size() + constWeightCount();
         CV_Check(num_inputs, num_inputs >= 2 && num_inputs <= 3, "LayerNorm2: require two (x, weight) or three (x, weight, bias) inputs");
 
         auto x_shape = inputs[0];
         int x_ndims = static_cast<int>(x_shape.size());
         int axis_ = normalize_axis(axis0, x_shape.dims);
 
-        auto w_shape = blobs.empty() ? inputs[1] : shape(blobs.front());
+        auto w_shape = constScale.empty() ? inputs[1] : shape(constScale);
         int w_ndims = static_cast<int>(w_shape.size());
         w_ndims = (axis_ == x_ndims - 1 && w_ndims == 2) ? (w_ndims - 1) : w_ndims;
         CV_CheckEQ(x_ndims - axis_, w_ndims, "LayerNorm2: weight rank mismatch");
@@ -103,7 +126,7 @@ public:
             CV_CheckEQ(x_shape[axis_ + i], w_shape[i], "LayerNorm2: weight dims mismatch");
         if (num_inputs >= 3)
         {
-            auto b_shape = blobs.empty() ? inputs[2] : shape(blobs.back());
+            auto b_shape = constBias.empty() ? inputs[2] : shape(constBias);
             CV_CheckEQ(w_shape.size(), b_shape.size(), "LayerNorm2: bias rank mismatch");
             for (size_t i = 0; i < w_shape.size(); ++i)
                 CV_CheckEQ(w_shape[i], b_shape[i], "LayerNorm2: bias dims mismatch");
@@ -130,7 +153,7 @@ public:
         outputs_arr.getMatVector(outputs);
 
         const Mat& input = inputs[0];
-        const Mat& scale = blobs.empty() ? inputs[1] : blobs.front();
+        const Mat& scale = constScale.empty() ? inputs[1] : constScale;
         Mat& output = outputs[0];
 
         int axis_ = normalize_axis(axis0, input.dims);
@@ -142,9 +165,9 @@ public:
             fastNormMeanInvStdDev(input, mean, invStdDev, epsilon, (size_t)axis_);
         }
 
-        if ((int)inputs.size() + (int)blobs.size() >= 3)
+        if ((int)inputs.size() + constWeightCount() >= 3)
         {
-            const Mat& bias = blobs.empty() ? inputs[2] : blobs.back();
+            const Mat& bias = constBias.empty() ? inputs[2] : constBias;
             fastNorm(input, scale, bias, output, epsilon, (size_t)axis_);
         }
         else

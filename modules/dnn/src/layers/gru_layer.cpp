@@ -42,6 +42,8 @@ class GRULayerImpl CV_FINAL : public GRULayer
     bool bidirectional;  // If true, produces both forward and reversed directions along time axis
     bool linearBeforeReset;
     float clipValue;     // Bound the input of the activations to [-clipValue, clipValue] when > 0
+    std::vector<Mat> weightBlobs;  // Wh, Wx, bias in the layout forward() consumes
+    Mat hInternal;                 // initial hidden state; follows the batch, so rebuilt per call
 
 public:
     GRULayerImpl(const LayerParams& params) : numTimeStamps(0), numSamples(0)
@@ -66,28 +68,6 @@ public:
                                     acts.getStringValue(i).c_str()));
         }
 
-        if (!blobs.empty())
-        {
-            CV_Assert(blobs.size() >= 3);
-
-            blobs[2] = blobs[2].reshape(1, 1);
-
-            const Mat& Wh = blobs[0];
-            const Mat& Wx = blobs[1];
-            const Mat& bias = blobs[2];
-            CV_CheckEQ(Wh.dims, 2, "");
-            CV_CheckEQ(Wx.dims, 2, "");
-            CV_CheckEQ(Wh.rows, Wx.rows, "");
-            CV_CheckEQ(Wh.rows, (1 + static_cast<int>(bidirectional)) * 3 * Wh.cols, "");
-            CV_CheckEQ(Wh.rows * 2, (int)bias.total(), "");
-            CV_CheckTypeEQ(Wh.type(), Wx.type(), "");
-            CV_CheckTypeEQ(Wx.type(), bias.type(), "");
-
-            if (blobs.size() > 3) {
-                const Mat& hInternal = blobs[3];
-                CV_CheckTypeEQ(Wx.type(), hInternal.type(), "");
-            }
-        }
         outTailShape.clear();
     }
 
@@ -99,28 +79,18 @@ public:
         CV_Assert(inputs.size() >= 1);
         const MatShape& inp0 = inputs[0]; // X (sequence input)
 
-        int _numOut, _numInp;
-        bool bidir = bidirectional;
-        const bool runtimeWeights = hasRuntimeWeights(inputs);
-        if (runtimeWeights)
-        {
-            const MatShape& W_shape = inputs[1];
-            const MatShape& R_shape = inputs[2];
-            CV_Assert(W_shape.size() == 3 && R_shape.size() == 3);
-            _numInp = W_shape[2];
-            _numOut = R_shape[2];
-            CV_Assert(W_shape[0] == R_shape[0] && W_shape[1] == R_shape[1] && W_shape[1] == 3 * _numOut);
-            bidir = (W_shape[0] > 1);
-            // direction=reverse with two-direction weights is rejected here, not in forward().
-            CV_CheckFalse(reverse && bidir,
-                          "GRU: direction=reverse is incompatible with two-direction weights");
-        }
-        else
-        {
-            CV_Assert(blobs.size() >= 2);
-            _numOut = blobs[0].size[1];
-            _numInp = blobs[1].size[1];
-        }
+        CV_CheckTrue(hasRuntimeWeights(inputs), "GRU: W and R are required inputs");
+        const MatShape& W_shape = inputs[1];
+        const MatShape& R_shape = inputs[2];
+        CV_Assert(W_shape.size() == 3 && R_shape.size() == 3);
+        const int _numInp = W_shape[2];
+        const int _numOut = R_shape[2];
+        CV_Assert(W_shape[0] == R_shape[0] && W_shape[1] == R_shape[1] &&
+                  W_shape[1] == 3 * _numOut);
+        const bool bidir = W_shape[0] > 1;
+        // direction=reverse with two-direction weights is rejected here, not in forward().
+        CV_CheckFalse(reverse && bidir,
+                      "GRU: direction=reverse is incompatible with two-direction weights");
 
         MatShape outResShape;
 
@@ -142,18 +112,6 @@ public:
             outResShape.push_back(_numSamples);                      // N
         }
         outResShape.push_back(_numOut);                              // hidden
-        MatShape outResShapeLegacy;
-        if (layout == BATCH_SEQ_HID)
-        {
-            outResShapeLegacy.push_back(_numSamples);                // N
-            outResShapeLegacy.push_back(inp0[1]);                    // T
-        }
-        else
-        {
-            outResShapeLegacy.push_back(inp0[0]);                    // T
-            outResShapeLegacy.push_back(_numSamples);                // N
-        }
-        outResShapeLegacy.push_back(_numOut * (1 + static_cast<int>(bidir))); // hidden * D
 
         MatShape yhShape;
         if (layout == BATCH_SEQ_HID)
@@ -170,9 +128,8 @@ public:
 
         const int outCount = std::max(requiredOutputs, 1);
         outputs.assign(outCount, MatShape());
-        const bool legacyPackedY = !runtimeWeights;
         // Slot #0 is Y, slot #1 is Y_h; a lone declared output can only mean Y.
-        outputs[0] = legacyPackedY ? outResShapeLegacy : outResShape; // slot #0 -> Y
+        outputs[0] = outResShape; // slot #0 -> Y
         if (outCount >= 2)
         {
             outputs[1] = yhShape;     // slot #1 -> Y_h
@@ -217,8 +174,6 @@ public:
         internals_arr.getMatVector(internals);
 
         prepareRuntimeState(input);
-        const bool legacyDirectMode = (input.size() == 1);
-        const bool useLinearBeforeReset = linearBeforeReset || legacyDirectMode;
 
         // ONNX sequence_lens (input #4): a row stops at its own length and keeps its state.
         Mat seqLens;
@@ -241,23 +196,22 @@ public:
 
         // Outputs are positional, as in getMemoryShapes(): slot #0 is Y, slot #1 is Y_h.
         Mat y = output.empty() ? Mat() : output[0];
-        Mat y3d2d;
-        if (!y.empty() && y.dims == 3)
-            y3d2d = y.reshape(1, numTimeStamps * numSamples);
-
         Mat yh = (output.size() > 1) ? output[1] : Mat();
         Mat xTs = sequence_input_time_major.reshape(1, numTimeStamps * numSamples);
 
         for (int i = 0; i < numDirs; ++i)
         {
-            const Mat &Wh = blobs[0].rowRange(i * blobs[0].rows / numDirs, (i + 1) * blobs[0].rows / numDirs);
-            const Mat &Wx = blobs[1].rowRange(i * blobs[1].rows / numDirs, (i + 1) * blobs[1].rows / numDirs);
-            Mat h_0 = blobs[3].rowRange(i * blobs[3].rows / numDirs, (i + 1) * blobs[3].rows / numDirs);
+            const Mat &Wh = weightBlobs[0].rowRange(i * weightBlobs[0].rows / numDirs,
+                                                    (i + 1) * weightBlobs[0].rows / numDirs);
+            const Mat &Wx = weightBlobs[1].rowRange(i * weightBlobs[1].rows / numDirs,
+                                                    (i + 1) * weightBlobs[1].rows / numDirs);
+            Mat h_0 = hInternal.rowRange(i * hInternal.rows / numDirs, (i + 1) * hInternal.rows / numDirs);
 
             int numOut = Wh.size[1];
             Mat bias;
-            if (blobs.size() > 2 && !blobs[2].empty() && blobs[2].cols >= (i + 1) * 6 * numOut)
-                bias = blobs[2].colRange(i * 6 * numOut, (i + 1) * 6 * numOut);
+            if (weightBlobs.size() > 2 && !weightBlobs[2].empty()
+                && weightBlobs[2].cols >= (i + 1) * 6 * numOut)
+                bias = weightBlobs[2].colRange(i * 6 * numOut, (i + 1) * 6 * numOut);
             else
                 bias = Mat::zeros(1, 6 * numOut, Wh.type());
             if (h_0.empty() || h_0.rows != numSamples || h_0.cols != numOut)
@@ -327,7 +281,7 @@ public:
                 Mat z = gates.colRange(0, gates.cols / 2);
                 Mat r = gates.colRange(gates.cols / 2, gates.cols);
 
-                if (useLinearBeforeReset)
+                if (linearBeforeReset)
                 {
                     // n_t = tanh(r (*) (h_(t-1) * Wh_n + b_hn) + x * Wx_n + b_in)
                     gemm(hInternal, wh_n, 1, n_t, 0, n_t, GEMM_2_T);      // h_(t-1) * Wh_n
@@ -355,7 +309,7 @@ public:
                 if (!seqLens.empty())
                     holdFinishedRows(seqLens, ts, hPrev, hInternal);
 
-                writeYStep(y, y3d2d, ts, i, numOut, hInternal, seqLens);
+                writeYStep(y, ts, i, hInternal, seqLens);
             }
 
             writeYhDir(yh, i, numDirs, hInternal);
@@ -369,58 +323,47 @@ private:
         return in.size() >= 3 && !in[1].empty() && !in[2].empty();
     }
 
+    void packWeights(const std::vector<Mat>& input)
+    {
+        const Mat& W_orig = input[1];  // [D, 3*H, I]
+        const Mat& R_orig = input[2];  // [D, 3*H, H]
+        CV_Assert(W_orig.dims == 3 && R_orig.dims == 3);
+
+        const int num_directions = W_orig.size[0];
+        CV_CheckGE(num_directions, 1, "GRU: num_directions must be 1 or 2");
+        CV_CheckLE(num_directions, 2, "GRU: num_directions must be 1 or 2");
+        // Rejected in getMemoryShapes() when reverse and two-direction weights meet.
+        bidirectional = (num_directions > 1);
+
+        // forward() only reads these, so they alias the graph tensors instead of copying.
+        weightBlobs.resize(3);
+        weightBlobs[0] = R_orig.reshape(1, R_orig.size[0] * R_orig.size[1]);
+        weightBlobs[1] = W_orig.reshape(1, W_orig.size[0] * W_orig.size[1]);
+    }
+
     void prepareRuntimeState(const std::vector<Mat>& input)
     {
         CV_Assert(!input.empty());
         const Mat& inp0 = input[0];
 
-        int numOut, numInp;
-        if (hasRuntimeWeights(input))
-        {
-            CV_Assert(input.size() >= 3);
-            const Mat& W_orig = input[1];  // [D, 3*H, I]
-            const Mat& R_orig = input[2];  // [D, 3*H, H]
-            CV_Assert(W_orig.dims == 3 && R_orig.dims == 3);
+        CV_CheckTrue(hasRuntimeWeights(input), "GRU: W and R are required inputs");
+        packWeights(input);
+        const int numOut = weightBlobs[0].size[1];
+        const int numInp = weightBlobs[1].size[1];
 
-            const int num_directions = W_orig.size[0];
-            numOut = R_orig.size[2];
-            numInp = W_orig.size[2];
-            CV_CheckGE(num_directions, 1, "GRU: num_directions must be 1 or 2");
-            CV_CheckLE(num_directions, 2, "GRU: num_directions must be 1 or 2");
-            // Rejected in getMemoryShapes() when reverse and two-direction weights meet.
-            bidirectional = (num_directions > 1);
-
-            blobs.resize(4);
-            blobs[0] = R_orig.reshape(1, R_orig.size[0] * R_orig.size[1]).clone(); // Wh
-            blobs[1] = W_orig.reshape(1, W_orig.size[0] * W_orig.size[1]).clone(); // Wx
-
-            if (input.size() > 3 && !input[3].empty())
-                blobs[2] = input[3].reshape(1, 1).clone();
-            else if (!blobs[2].empty())
-                blobs[2] = blobs[2].reshape(1, 1).clone();
-            else
-                blobs[2] = Mat::zeros(1, num_directions * 6 * numOut, W_orig.type());
-
-            if (input.size() > 5 && !input[5].empty())
-                blobs[3] = input[5].reshape(1, input[5].size[0] * input[5].size[1]).clone();
-            else if (!blobs[3].empty())
-                blobs[3] = blobs[3].reshape(1, 1).clone();
-            else
-                blobs[3] = Mat::zeros(1, num_directions * numOut, W_orig.type());
-        }
+        const int num_directions = 1 + static_cast<int>(bidirectional);
+        if (input.size() > 3 && !input[3].empty())
+            weightBlobs[2] = input[3].reshape(1, 1);
+        else if (!weightBlobs[2].empty())
+            weightBlobs[2] = weightBlobs[2].reshape(1, 1);
         else
-        {
-            CV_Assert(blobs.size() >= 2);
-            numOut = blobs[0].size[1];
-            numInp = blobs[1].size[1];
+            weightBlobs[2] = Mat::zeros(1, num_directions * 6 * numOut, weightBlobs[1].type());
 
-            if (input.size() > 3 && !input[3].empty())
-                blobs[2] = input[3].reshape(1, 1).clone();
-            else if (blobs.size() > 2 && !blobs[2].empty())
-                blobs[2] = blobs[2].reshape(1, 1).clone();
-            else
-                blobs[2] = Mat::zeros(1, (1 + static_cast<int>(bidirectional)) * 6 * numOut, blobs[1].type());
-        }
+        // Only an input can supply h0, so anything left over belongs to the previous call.
+        if (input.size() > 5 && !input[5].empty())
+            hInternal = input[5].reshape(1, input[5].size[0] * input[5].size[1]).clone();
+        else
+            hInternal.release();
 
         if (outTailShape.empty())
             outTailShape.assign(1, numOut);
@@ -442,10 +385,10 @@ private:
         const int numDirs = 1 + static_cast<int>(bidirectional);
         const int expectedRows = numDirs * numSamples;
         const int expectedCols = numOut;
-        if (blobs.size() <= 3 || blobs[3].empty())
-            blobs.resize(4), blobs[3] = Mat::zeros(expectedRows, expectedCols, blobs[1].type());
+        if (hInternal.empty())
+            hInternal = Mat::zeros(expectedRows, expectedCols, weightBlobs[1].type());
 
-        Mat& h0 = blobs[3];
+        Mat& h0 = hInternal;
         if (h0.rows == expectedRows && h0.cols == expectedCols)
             return;
         if (h0.total() == (size_t)(numDirs * expectedCols))
@@ -466,20 +409,13 @@ private:
         CV_CheckEQ(h0.cols, expectedCols, "Initial hidden state blob has incorrect dimensions");
     }
 
-    void writeYStep(Mat& y, Mat& y3d2d, int ts, int dir, int numOut, const Mat& hState,
-                    const Mat& seqLens = Mat()) const
+    void writeYStep(Mat& y, int ts, int dir, const Mat& hState, const Mat& seqLens = Mat()) const
     {
         if (y.empty())
             return;
 
         Mat ySlice2d;
-        if (y.dims == 3)
-        {
-            CV_CheckLE((dir + 1) * numOut, y3d2d.cols, "Invalid Y shape for current direction");
-            ySlice2d = y3d2d.rowRange(ts * numSamples, (ts + 1) * numSamples)
-                            .colRange(dir * numOut, (dir + 1) * numOut);
-        }
-        else if (layout == BATCH_SEQ_HID)
+        if (layout == BATCH_SEQ_HID)
         {
             Range ranges[4] = { Range::all(), Range(ts, ts + 1), Range(dir, dir + 1), Range::all() };
             ySlice2d = y(ranges).reshape(1, numSamples);

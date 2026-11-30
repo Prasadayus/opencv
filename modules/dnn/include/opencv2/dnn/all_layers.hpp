@@ -198,11 +198,14 @@ CV__DNN_INLINE_NS_BEGIN
      *
      * - input[0] containing the features of the input sequence.
      * input[0] should have shape [`T`, `N`, `data_dims`] where `T` is sequence length, `N` is batch size, `data_dims` is input size
-     * - output would have shape [`T`, `N`, `D` * `hidden_size`] where `D = 2` if layer is bidirectional otherwise `D = 1`
+     * - input[1] W, input[2] R and input[3] B are the ONNX weight tensors
+     * - input[4] sequence_lens and input[5] initial_h are optional
+     * - output would have shape [`T`, `D`, `N`, `hidden_size`] where `D = 2` if layer is bidirectional otherwise `D = 1`
      *
      * Depends on the following attributes:
      * - hidden_size - Number of neurons in the hidden layer
      * - direction - RNN could be bidirectional or forward
+     * - linear_before_reset - when 1, the reset gate is applied after @f$W_{hn}@f$, as in the formula below
      *
      * The final hidden state @f$ h_t @f$ computes by the following formulas:
      *
@@ -406,13 +409,17 @@ CV__DNN_INLINE_NS_BEGIN
         bool per_channel = true;
         bool input_is_u8 = false;
         bool float_input = false; // accept FP32 NCHW and quantize+interleave internally
-        // blobs[0] = quantized weights, blobs[1] = fused bias, blobs[2] = output multiplier
         Mat weights, bias, outputMultiplier;
     };
 
     class CV_EXPORTS Conv2Int8Layer : public Layer
     {
     public:
+        /** @brief Creates the ONNX ConvInteger form of the layer.
+         * @param params layer parameters; "int32_output" must be true, because the requantizing
+         *        int8 form is built only from Conv2Int8Params, by the QDQ fusion
+         * @return the ConvInteger layer: int32 sums of (X - x_zero_point) * (W - w_zero_point)
+         */
         static Ptr<Conv2Int8Layer> create(const LayerParams& params);
         static Ptr<Conv2Int8Layer> create(const Conv2Int8Params& params);
 

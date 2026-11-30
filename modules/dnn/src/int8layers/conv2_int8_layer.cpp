@@ -272,9 +272,10 @@ static void convIntegerScalar(const Mat& inp, const Mat& wshift, int x_zp,
     });
 }
 
-class Conv2Int8LayerImpl CV_FINAL : public Conv2Int8Layer
+class Conv2Int8LayerImpl CV_FINAL : public Conv2Int8Layer, public OwnedConstWeights
 {
 public:
+    Mat unpackedWeights; // plain K x Cg x kH x kW int8 filter, until forward() repacks it
     Mat weights;       // repacked int8 weights in block format
     Mat weightsVNNI;   // VNNI-transposed weights (pre-computed)
     Mat biasInt32;
@@ -324,13 +325,6 @@ public:
         int32_output = params.get<bool>("int32_output", false);
 
         addResidual = false;
-
-        if (!blobs.empty()) {
-            CV_Assert(blobs.size() >= 3);
-            wshape0 = blobs[0].shape();
-            biasInt32 = blobs[1];
-            outMultiplier = blobs[2];
-        }
     }
 
     Conv2Int8LayerImpl(const Conv2Int8Params& p)
@@ -354,10 +348,42 @@ public:
 
         if (!p.weights.empty()) {
             wshape0 = p.weights.shape();
+            unpackedWeights = p.weights;
             biasInt32 = p.bias;
             outMultiplier = p.outputMultiplier;
-            blobs = { p.weights, p.bias, p.outputMultiplier };
         }
+    }
+
+    int constWeightCount() const CV_OVERRIDE
+    {
+        // ConvInteger reads its weights from an input, so it owns nothing a caller can reach.
+        return (int32_output || wshape0.empty()) ? 0 : 3;
+    }
+
+    Mat constWeight(int index) const CV_OVERRIDE
+    {
+        if (index == 0)
+            return unpackedWeights;
+        return index == 1 ? biasInt32 : (index == 2 ? outMultiplier : Mat());
+    }
+
+    bool setConstWeight(int index, const Mat& m) CV_OVERRIDE
+    {
+        // The filter is not settable: the QDQ fusion folded -input_zp * sum(W[oc]) into the
+        // bias, and the unfused bias is gone, so a new filter would keep the old correction.
+        if (index == 1) {
+            if (m.type() != CV_32SC1 || m.total() != (size_t)wshape0[0])
+                return false;
+            biasInt32 = m.clone();
+        } else if (index == 2) {
+            if (m.type() != CV_32FC1 || m.total() != outMultiplier.total())
+                return false;
+            outMultiplier = m.clone();
+        } else {
+            return false;
+        }
+        dropDerivedWeights();
+        return true;
     }
 
     void getTypes(const std::vector<MatType>& inputs,
@@ -398,6 +424,8 @@ public:
             inpshape = inpshape.toLayout(DATA_LAYOUT_BLOCK, C0);
         }
         CV_Assert(!int32_output || ninputs >= 2);
+        CV_CheckFalse(!int32_output && wshape0.empty(),
+                      "DNN/Conv2Int8: the requantizing form is built only from Conv2Int8Params");
         const MatShape& wshape = int32_output ? inpshapes[1] : wshape0;
         outshapes.assign(1, convInferShape(inpshape, wshape, emptyKernelShape,
                                            ngroups, strides, dilations,
@@ -506,16 +534,31 @@ public:
         });
     }
 
+    // Only the shape half of the window-packing gate can be decided before the first forward:
+    // float_input is set by a later fusion pass and the output shape needs an input.
+    bool windowPackingShapeFits(int C0) const
+    {
+        return ngroups == 1 && C0 == 8 && wshape0.dims == 4 &&
+               wshape0[1] <= 4 && wshape0[2] * wshape0[3] != 1;
+    }
+
+    // Only the bias and the multiplier are settable, and forward() rebuilds these four from them.
+    void dropDerivedWeights()
+    {
+        weightsVNNI.release();
+        biasVNNI.release();
+        biasU8.release();
+        biasBaselineU8.release();
+    }
+
     bool canUseWindowPacking(const MatShape& outshape, int C0) const
     {
         static const bool enabled =
             utils::getConfigurationParameterBool("OPENCV_DNN_INT8_CONV_WINDOW_PACKING", true);
-        if (!enabled || !float_input || ngroups != 1 || blobs.empty() || C0 != 8 ||
-            wshape0.dims != 4 || outshape.dims != 5)
+        if (!enabled || !float_input || unpackedWeights.empty() ||
+            !windowPackingShapeFits(C0) || outshape.dims != 5)
             return false;
         int C = wshape0[1], kh = wshape0[2], kw = wshape0[3];
-        if (C > 4 || kh * kw == 1)
-            return false;
         size_t Cw8 = (size_t)(kh * kw * C + C0 - 1) / C0 * C0;
         size_t nbytes = (size_t)outshape[0] * outshape[2] * outshape[3] * Cw8;
         return nbytes <= ((size_t)64 << 20);
@@ -526,7 +569,7 @@ public:
         int K = wshape0[0], C = wshape0[1], kh = wshape0[2], kw = wshape0[3];
         int Cw8 = (kh * kw * C + C0 - 1) / C0 * C0;
         if (winWeights.empty()) {
-            const Mat& w = blobs[0];
+            const Mat& w = unpackedWeights;
             CV_Assert(w.type() == CV_8SC1 && w.isContinuous() && w.total() == (size_t)K * C * kh * kw);
             Mat w1x1(std::vector<int>{K, Cw8, 1, 1}, CV_8SC1, Scalar(0));
             const int8_t* src = w.ptr<int8_t>();
@@ -779,8 +822,14 @@ public:
 
         int C0 = inpshape.back();
 
-        if (weights.empty() && !blobs.empty()) {
-            repackConvWeightsInt8(blobs[0], weights, ngroups, C0);
+        if (weights.empty() && !unpackedWeights.empty()) {
+            repackConvWeightsInt8(unpackedWeights, weights, ngroups, C0);
+            // initWindowConv() is the only other reader and may still arm on a later input shape.
+            // Dropping the plain filter is only safe where getParam() can re-read the initializer.
+            Net::Impl* netimpl_ = getNetImpl(this);
+            const bool reloadable = netimpl_ && netimpl_->canReloadParam(name, 0);
+            if (reloadable && !(float_input && windowPackingShapeFits(C0)))
+                unpackedWeights.release();
         }
 
         if (weightsVNNI.empty() && !weights.empty()) {

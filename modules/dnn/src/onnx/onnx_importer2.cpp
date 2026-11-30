@@ -97,6 +97,7 @@ public:
 
     Net parseFile(const char *onnxFile, bool mapExternalData = true);
     Net parseBuffer(const void* buffer, size_t sizeBuffer);
+    Mat readInitializer(const char* onnxFile, const std::string& name);
 
 protected:
     FPDenormalsIgnoreHintScope fp_denormals_ignore_scope;
@@ -401,6 +402,29 @@ Net ONNXImporter2::parseFile(const char *onnxFilename_, bool mapExternalData)
     }
 
     return parseModel();
+}
+
+Mat ONNXImporter2::readInitializer(const char* onnxFilename_, const std::string& name)
+{
+    CV_Assert(onnxFilename_);
+    onnxFilename = onnxFilename_;
+    onnxBasePath = utils::fs::getParent(onnxFilename_);
+    // One tensor is wanted, not a mapping to keep, so take the copying path, which
+    // getMatFromTensor() guarantees produces the same values.
+    externalData.mappingEnabled = false;
+
+    std::fstream input(onnxFilename, std::ios::in | std::ios::binary);
+    if (!input)
+        CV_Error(Error::StsBadArg, format("Can't read ONNX file: %s", onnxFilename_));
+    if (!model_proto.ParseFromIstream(&input))
+        CV_Error(Error::StsUnsupportedFormat, format("Failed to parse ONNX model: %s", onnxFilename_));
+
+    const opencv_onnx::GraphProto& g = model_proto.graph();
+    for (int i = 0; i < g.initializer_size(); i++) {
+        if (g.initializer(i).name() == name)
+            return parseTensor(g.initializer(i));
+    }
+    return Mat();
 }
 
 Net ONNXImporter2::parseBuffer(const void* buffer, size_t sizeBuffer)
@@ -994,10 +1018,13 @@ Ptr<Graph> ONNXImporter2::parseGraph(opencv_onnx::GraphProto* graph_proto, bool 
         opencv_onnx::TensorProto* const_i = graph_proto->mutable_initializer(i);
         Mat t = parseTensor(*const_i);
         std::string name = remap(const_i->name());
+        Arg arg;
         if (mainGraph_ && !graph_output_names.count(name))
-            addConstArg(name, t, const_i->data_type());
+            arg = addConstArg(name, t, const_i->data_type());
         else
-            netimpl->newConstArg(name, t);
+            arg = netimpl->newConstArg(name, t);
+        if (mainGraph_)
+            netimpl->constArgNames.insert({arg.idx, const_i->name()});
         releaseONNXTensor(*const_i);
     }
 
@@ -1814,11 +1841,7 @@ void ONNXImporter2::parseMatMulNBits(LayerParams& layerParams, const opencv_onnx
     CV_CheckTrue(net.isConstArg(node_inputs[1]) && net.isConstArg(node_inputs[2]),
                  "DNN/MatMulNBits: packed weights and scales must be constants");
 
-    layerParams.blobs.push_back(net.argTensor(node_inputs[1]));
-    Mat scales;
-    net.argTensor(node_inputs[2]).convertTo(scales, CV_32F);
-    layerParams.blobs.push_back(scales);
-    addLayer(layerParams, node_proto, 1);
+    addLayer(layerParams, node_proto);
 }
 
 void ONNXImporter2::parseConv(LayerParams& layerParams, const opencv_onnx::NodeProto& node_proto)
@@ -2652,17 +2675,8 @@ void ONNXImporter2::parseLayerNorm(LayerParams& layerParams, const opencv_onnx::
 {
     int n_inputs = node_proto.input_size();
     CV_Assert(2 <= n_inputs && n_inputs <= 3);
-    if (net.isConstArg(node_inputs[1]) && (n_inputs == 2 || net.isConstArg(node_inputs[2]))) {
-        Mat scale = net.argTensor(node_inputs[1]);
-        layerParams.blobs.push_back(scale);
-        if (n_inputs > 2) {
-            Mat bias = net.argTensor(node_inputs[2]);
-            layerParams.blobs.push_back(bias);
-        }
-        n_inputs = 1;
-    }
     layerParams.type = "LayerNormalization2";
-    addLayer(layerParams, node_proto, n_inputs);
+    addLayer(layerParams, node_proto);
 }
 
 // Gelu(approximate='tanh') is 0.5*x*(1+tanh(sqrt(2/pi)*(x + 0.044715*x^3))), a different
@@ -3116,22 +3130,7 @@ void ONNXImporter2::parseQSoftmax(LayerParams& layerParams, const opencv_onnx::N
 }
 
 void ONNXImporter2::parseRotaryEmbedding(LayerParams& params, const opencv_onnx::NodeProto& node_proto) {
-    int i, n_inputs = node_proto.input_size();
-
-    for (i = 1; i < n_inputs; i++) {
-        if (!net.isConstArg(node_inputs[i]))
-            break;
-    }
-
-    if (i == n_inputs) {
-        for (i = 1; i < n_inputs; i++) {
-            Mat blob = net.argTensor(node_inputs[i]);
-            params.blobs.push_back(blob);
-        }
-        n_inputs = 1;
-    }
-
-    addLayer(params, node_proto, n_inputs);
+    addLayer(params, node_proto);
 }
 
 void ONNXImporter2::parseAttention(LayerParams& params, const opencv_onnx::NodeProto& node_proto) {
@@ -3188,23 +3187,8 @@ void ONNXImporter2::parseAttention(LayerParams& params, const opencv_onnx::NodeP
 }
 
 void ONNXImporter2::parseAttentionOnnxAi(LayerParams& params, const opencv_onnx::NodeProto& node_proto) {
-    int i, n_inputs = node_proto.input_size();
-
-    for (i = 1; i < n_inputs; i++) {
-        if (!net.isConstArg(node_inputs[i]))
-            break;
-    }
-
-    if (i == n_inputs) {
-        for (i = 1; i < n_inputs; i++) {
-            Mat blob = net.argTensor(node_inputs[i]);
-            params.blobs.push_back(blob);
-        }
-        n_inputs = 1;
-    }
     params.type = "AttentionOnnxAi";
-
-    addLayer(params, node_proto, n_inputs);
+    addLayer(params, node_proto);
 }
 
 void ONNXImporter2::parseSDPA(LayerParams& params, const opencv_onnx::NodeProto& node_proto) {
@@ -3887,6 +3871,12 @@ Net readNetFromONNX2(const std::vector<uchar>& buffer)
     return importer.parseBuffer(buffer.data(), buffer.size());
 }
 
+Mat readOnnxInitializer(const std::string& modelFileName, const std::string& initializerName)
+{
+    ONNXImporter2 importer;
+    return importer.readInitializer(modelFileName.c_str(), initializerName);
+}
+
 #else  // HAVE_PROTOBUF
 
 #define DNN_PROTOBUF_UNSUPPORTED() CV_Error(Error::StsError, "DNN/ONNX: Build OpenCV with Protobuf to import ONNX models")
@@ -3900,6 +3890,10 @@ Net readNetFromONNX2(const char*, size_t) {
 }
 
 Net readNetFromONNX2(const std::vector<uchar>&) {
+    DNN_PROTOBUF_UNSUPPORTED();
+}
+
+Mat readOnnxInitializer(const std::string&, const std::string&) {
     DNN_PROTOBUF_UNSUPPORTED();
 }
 

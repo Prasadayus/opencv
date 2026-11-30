@@ -1654,28 +1654,103 @@ void Net::Impl::setInput(InputArray blob, const String& name, double scalefactor
 }
 
 
+Mat Net::Impl::reloadConstArg(Arg arg) const
+{
+    std::map<int, std::string>::const_iterator it = constArgNames.find(arg.idx);
+    if (it == constArgNames.end())
+        return Mat();
+    if (modelFileName.empty())
+        CV_Error_(Error::StsNotImplemented,
+                  ("DNN: constant '%s' was released and the net has no model file to re-read it from",
+                   argName(arg).c_str()));
+    return readOnnxInitializer(modelFileName, it->second);
+}
+
 Mat Net::Impl::getParam(int layer, int numParam) const
 {
-    std::vector<Mat>& layerBlobs = getLayer(layer)->blobs;
-    CV_Assert(numParam < (int)layerBlobs.size());
-    return layerBlobs[numParam];
+    Ptr<Layer> l = getLayer(layer);
+
+    // An owner reads its own members, never blobs, so ask it before falling back.
+    const OwnedConstWeights* owner = dynamic_cast<const OwnedConstWeights*>(l.get());
+    if (owner && numParam < owner->constWeightCount())
+    {
+        Mat m = owner->constWeight(numParam);
+        if (!m.empty())
+            return m;
+    }
+
+    std::vector<Mat>& layerBlobs = l->blobs;
+    if (numParam < (int)layerBlobs.size())
+        return layerBlobs[numParam];
+
+    // Repacked into a layout the caller cannot read as the model's weight, so go back to the file.
+    std::map<std::string, std::vector<Arg> >::const_iterator taken = layerConstArgs.find(l->name);
+    if (taken != layerConstArgs.end() && numParam < (int)taken->second.size())
+    {
+        Mat m = reloadConstArg(taken->second[numParam]);
+        if (!m.empty())
+            return m;
+    }
+
+    CV_Error_(Error::StsOutOfRange,
+              ("DNN: layer '%s' has no param %d to return", l->name.c_str(), numParam));
+}
+
+bool Net::Impl::canReloadParam(const std::string& layerName, int numParam) const
+{
+    if (modelFileName.empty() || numParam < 0)
+        return false;
+    std::map<std::string, std::vector<Arg> >::const_iterator taken = layerConstArgs.find(layerName);
+    if (taken == layerConstArgs.end() || numParam >= (int)taken->second.size())
+        return false;
+    // Only an initializer carries a name to look the tensor up by; a folded constant does not.
+    return constArgNames.find(taken->second[numParam].idx) != constArgNames.end();
 }
 
 // Bump only the epoch: the executor holding the packed weights may be another object.
-static void markLayerWeightsChanged(const Ptr<LayerInfo>& layer)
+// The file no longer describes what the layer holds, so getParam() must stop falling back to it.
+void Net::Impl::markLayerWeightsChanged(const Ptr<LayerInfo>& layer, int numParam)
 {
     layer->weightEpoch++;
+    if (numParam < 0)
+    {
+        layerConstArgs.erase(layer->name);
+        return;
+    }
+    // Only the written param stops matching the file; the others still re-read correctly.
+    std::map<std::string, std::vector<Arg> >::iterator taken = layerConstArgs.find(layer->name);
+    if (taken != layerConstArgs.end() && numParam < (int)taken->second.size())
+        taken->second[numParam] = Arg();
 }
 
 void Net::Impl::setParam(int layer, int numParam, const Mat& blob)
 {
     // FIXIT we should not modify "execution" instance
-    std::vector<Mat>& layerBlobs = getLayer(layer)->blobs;
-    CV_Assert(numParam < (int)layerBlobs.size());
-    // we don't make strong checks, use this function carefully
-    layerBlobs[numParam] = blob;
-    if (mainGraph)
-        markLayerWeightsChanged(getLayer(layer));
+    Ptr<Layer> l = getLayer(layer);
+
+    OwnedConstWeights* owner = dynamic_cast<OwnedConstWeights*>(l.get());
+    if (owner && numParam < owner->constWeightCount())
+    {
+        if (!owner->setConstWeight(numParam, blob))
+            CV_Error_(Error::StsBadArg,
+                      ("DNN: layer '%s' rejected param %d", l->name.c_str(), numParam));
+        if (mainGraph)
+            markLayerWeightsChanged(l, numParam);
+        return;
+    }
+
+    std::vector<Mat>& layerBlobs = l->blobs;
+    if (numParam < (int)layerBlobs.size())
+    {
+        // we don't make strong checks, use this function carefully
+        layerBlobs[numParam] = blob;
+        if (mainGraph)
+            markLayerWeightsChanged(l, numParam);
+        return;
+    }
+
+    CV_Error_(Error::StsOutOfRange,
+              ("DNN: layer '%s' has fewer than %d params", l->name.c_str(), numParam + 1));
 }
 
 void Net::Impl::setParam(const std::string& outputTensorName, int numParam, const Mat& blob)
@@ -1707,9 +1782,19 @@ void Net::Impl::setParam(const std::string& outputTensorName, int numParam, cons
             if (!produces)
                 continue;
 
+            OwnedConstWeights* owner = dynamic_cast<OwnedConstWeights*>(layer.get());
+            if (owner && numParam < owner->constWeightCount()) {
+                if (!owner->setConstWeight(numParam, blob))
+                    CV_Error_(Error::StsBadArg,
+                              ("DNN: op producing '%s' rejected param %d",
+                               outputTensorName.c_str(), numParam));
+                markLayerWeightsChanged(layer, numParam);
+                return;
+            }
+
             if (numParam < (int)layer->blobs.size()) {
                 layer->blobs[numParam] = blob;
-                markLayerWeightsChanged(layer);
+                markLayerWeightsChanged(layer, numParam);
                 return;
             }
 
