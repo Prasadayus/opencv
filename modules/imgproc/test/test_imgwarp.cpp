@@ -852,6 +852,82 @@ TEST(Resize, Area_fractional_shared_rows)
     EXPECT_EQ(0.0, cv::norm(dst, expected, NORM_INF));
 }
 
+TEST(Resize, Area_2x2)
+{
+    const int depths[] = {CV_8U, CV_16U, CV_16S, CV_32F};
+    const int widths[] = {1, 7, 33, 67, 131};
+    RNG& rng = theRNG();
+    for (int depth : depths)
+        for (int cn : {1, 3, 4})
+            for (int dw : widths)
+            {
+                SCOPED_TRACE(cv::format("depth=%d cn=%d dw=%d", depth, cn, dw));
+                const int dh = 3, type = CV_MAKETYPE(depth, cn);
+                Mat storage(dh*2 + 2, dw*2 + 5, type);
+                Mat src = storage(Rect(1, 1, dw*2, dh*2));
+                if (depth == CV_32F)
+                    rng.fill(src, RNG::UNIFORM, -1000, 1000);
+                else
+                    rng.fill(src, RNG::UNIFORM, depth == CV_16S ? -32768 : 0, depth == CV_8U ? 256 : 65536);
+
+                Mat src64, expected(dh, dw, CV_64FC(cn));
+                src.convertTo(src64, CV_64F);
+                for (int y = 0; y < dh; y++)
+                    for (int x = 0; x < dw*cn; x++)
+                    {
+                        const int x0 = (x/cn*2)*cn + x%cn;
+                        const double* S0 = src64.ptr<double>(y*2);
+                        const double* S1 = src64.ptr<double>(y*2 + 1);
+                        const double sum = S0[x0] + S0[x0 + cn] + S1[x0] + S1[x0 + cn];
+                        expected.ptr<double>(y)[x] = depth == CV_32F ? sum*0.25 : std::floor((sum + 2)/4);
+                    }
+
+                Mat dst, dst64;
+                resize(src, dst, Size(dw, dh), 0, 0, INTER_AREA);
+                dst.convertTo(dst64, CV_64F);
+                EXPECT_LE(cvtest::norm(dst64, expected, NORM_INF), depth == CV_32F ? 1e-3 : 0);
+            }
+}
+
+TEST(Resize, Area_fractional)
+{
+    const int depths[] = {CV_8U, CV_16U, CV_16S, CV_32F};
+    const Size sizes[][2] = {{Size(101, 37), Size(61, 23)}, {Size(640, 9), Size(213, 4)},
+                             {Size(97, 31), Size(13, 5)}, {Size(19, 7), Size(18, 6)}};
+    RNG& rng = theRNG();
+    struct UseOptimizedGuard
+    {
+        const bool saved = cv::useOptimized();
+        ~UseOptimizedGuard() { cv::setUseOptimized(saved); }
+    } guard;
+    for (int depth : depths)
+        for (int cn = 1; cn <= 5; cn++)
+            for (const auto& sz : sizes)
+            {
+                SCOPED_TRACE(cv::format("depth=%d cn=%d %dx%d -> %dx%d", depth, cn,
+                                        sz[0].width, sz[0].height, sz[1].width, sz[1].height));
+                Mat storage(sz[0].height + 2, sz[0].width + 3, CV_MAKETYPE(depth, cn));
+                Mat src = storage(Rect(1, 1, sz[0].width, sz[0].height));
+                if (depth == CV_32F)
+                    rng.fill(src, RNG::UNIFORM, -1000, 1000);
+                else
+                    rng.fill(src, RNG::UNIFORM, depth == CV_16S ? -32768 : 0, depth == CV_8U ? 256 : 65536);
+
+                Mat dst, dstRef, src64, dst64;
+                cv::setUseOptimized(false);
+                resize(src, dstRef, sz[1], 0, 0, INTER_AREA);
+                cv::setUseOptimized(guard.saved);
+                resize(src, dst, sz[1], 0, 0, INTER_AREA);
+                // the compiler may contract the scalar loop into FMA; 2.5e-4 is about 4 ulps at 1000
+                EXPECT_LE(cvtest::norm(dst, dstRef, NORM_INF), depth == CV_32F ? 2.5e-4 : 1);
+
+                src.convertTo(src64, CV_64F);
+                resize(src64, dst64, sz[1], 0, 0, INTER_AREA);
+                dst.convertTo(dst, CV_64F);
+                EXPECT_LE(cvtest::norm(dst, dst64, NORM_INF), depth == CV_32F ? 1e-3 : 1);
+            }
+}
+
 TEST(Resize, Area_half)
 {
     const Size size(258, 130);
@@ -909,6 +985,48 @@ TEST(Resize, Area_fractional_rounds_to_half)
     EXPECT_EQ(11, dst.at<Vec4b>(0, 0)[1]);
 }
 
+// 8U INTER_AREA with integer scales other than 2x2: every output is the cell mean rounded as
+// saturate_cast<uchar>(sum*(1.f/area)). Covers vector bodies and tails, the 16-bit column sums at
+// 257 rows and spans around 1024 elements.
+TEST(Resize, Area_integer_scale_8u)
+{
+    struct Case { int sx, sy, cn, dw, dh; bool saturated; } cases[] = {
+        {4, 4, 1, 257, 3, false}, {4, 4, 3, 131, 3, false}, {4, 4, 4, 130, 3, false}, {4, 4, 2, 70, 2, false},
+        {4, 4, 3, 5, 2, false}, {3, 3, 3, 99, 2, false}, {5, 5, 1, 201, 2, false}, {8, 8, 4, 67, 2, false},
+        {3, 2, 1, 150, 2, false}, {1, 257, 1, 300, 1, true}, {1, 258, 1, 300, 1, true},
+        {256, 1, 4, 3, 2, true}, {257, 1, 4, 3, 2, true}, {341, 1, 3, 3, 2, false}, {342, 1, 3, 3, 2, false},
+        {100, 1, 3, 25, 1, false},
+    };
+    RNG& rng = theRNG();
+    for (const Case& c : cases)
+    {
+        SCOPED_TRACE(cv::format("%dx%d cn=%d %dx%d", c.sx, c.sy, c.cn, c.dw, c.dh));
+        const int type = CV_8UC(c.cn);
+        Mat storage(c.dh*c.sy + 2, c.dw*c.sx + 5, type);
+        Mat src = storage(Rect(1, 1, c.dw*c.sx, c.dh*c.sy));
+        if (c.saturated)
+            src.setTo(Scalar::all(255));
+        else
+            rng.fill(src, RNG::UNIFORM, 0, 256);
+
+        Mat expected(c.dh, c.dw, type);
+        const float scale = 1.f/(c.sx*c.sy);
+        for (int y = 0; y < c.dh; y++)
+            for (int x = 0; x < c.dw*c.cn; x++)
+            {
+                int sum = 0;
+                for (int ky = 0; ky < c.sy; ky++)
+                    for (int kx = 0; kx < c.sx; kx++)
+                        sum += src.ptr<uchar>(y*c.sy + ky)[(x/c.cn*c.sx + kx)*c.cn + x%c.cn];
+                expected.ptr<uchar>(y)[x] = saturate_cast<uchar>(sum*scale);
+            }
+
+        Mat dst;
+        resize(src, dst, expected.size(), 0, 0, INTER_AREA);
+        EXPECT_EQ(0, cvtest::norm(dst, expected, NORM_INF));
+    }
+}
+
 TEST(Resize, lanczos4_regression_16192)
 {
     Size src_size(11, 17);
@@ -935,6 +1053,59 @@ TEST(Resize, nearest_regression_15075)
 
     cv::resize(src, dst, dst_size, 0, 0, INTER_NEAREST);
     EXPECT_EQ(C, cvtest::norm(dst, NORM_L1)) << src.size;
+}
+
+// Fixed-point INTER_LINEAR taps of a 2x upscale: sources s0, s1 with 11-bit weights a0, a1
+static void linear2xUpTaps(int len, bool zeroBorderFrac, std::vector<Vec4i>& taps)
+{
+    taps.resize(len*2);
+    for (int d = 0; d < len*2; d++)
+    {
+        float f = (d + 0.5f)*0.5f - 0.5f;
+        int s = cvFloor(f);
+        f -= s;
+        if (zeroBorderFrac && (s < 0 || s >= len - 1))
+            f = 0;
+        const int s0 = std::min(std::max(s, 0), len - 1), s1 = std::min(std::max(s + 1, 0), len - 1);
+        taps[d] = Vec4i(s0, s1, saturate_cast<short>((1.f - f)*2048), saturate_cast<short>(f*2048));
+    }
+}
+
+TEST(Resize, Linear_2x_up_8u)
+{
+    const Size sizes[] = {Size(1, 1), Size(2, 3), Size(17, 5), Size(33, 4), Size(100, 7), Size(257, 3)};
+    RNG& rng = theRNG();
+    for (int cn = 1; cn <= 4; cn++)
+        for (const Size& sz : sizes)
+        {
+            SCOPED_TRACE(cv::format("cn=%d %dx%d", cn, sz.width, sz.height));
+            Mat storage(sz.height + 2, sz.width + 3, CV_8UC(cn));
+            Mat src = storage(Rect(1, 1, sz.width, sz.height));
+            rng.fill(src, RNG::UNIFORM, 0, 256);
+
+            std::vector<Vec4i> tx, ty;
+            linear2xUpTaps(sz.width, true, tx);
+            linear2xUpTaps(sz.height, false, ty);
+            Mat expected(sz.height*2, sz.width*2, CV_8UC(cn));
+            for (int y = 0; y < expected.rows; y++)
+                for (int x = 0; x < expected.cols; x++)
+                    for (int c = 0; c < cn; c++)
+                    {
+                        int h[2];
+                        for (int k = 0; k < 2; k++)
+                        {
+                            const uchar* S = src.ptr<uchar>(ty[y][k]);
+                            h[k] = S[tx[x][0]*cn + c]*tx[x][2] + S[tx[x][1]*cn + c]*tx[x][3];
+                        }
+                        expected.ptr<uchar>(y)[x*cn + c] =
+                            saturate_cast<uchar>((((ty[y][2]*(h[0] >> 4)) >> 16) + ((ty[y][3]*(h[1] >> 4)) >> 16) + 2) >> 2);
+                    }
+
+            // A batch of one skips the HAL, which may round differently.
+            std::vector<Mat> srcs(1, src), dsts;
+            resize(srcs, dsts, Size(), 2, 2, INTER_LINEAR);
+            EXPECT_EQ(0, cvtest::norm(dsts[0], expected, NORM_INF));
+        }
 }
 
 // Horizontal upscaling of 8UC1 (fx > 1) exercises the carotene NEON path
