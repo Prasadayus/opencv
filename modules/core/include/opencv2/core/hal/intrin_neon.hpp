@@ -2638,74 +2638,44 @@ inline v_float64x2 v_cvt_f64(const v_int64x2& a)
 
 ////////////// Lookup table access ////////////////////
 
+// A lane load per table entry. Going through a stack array instead would add a store-to-load
+// stall to every gather.
 inline v_int8x16 v_lut(const schar* tab, const int* idx)
 {
-    schar CV_DECL_ALIGNED(32) elems[16] =
-    {
-        tab[idx[ 0]],
-        tab[idx[ 1]],
-        tab[idx[ 2]],
-        tab[idx[ 3]],
-        tab[idx[ 4]],
-        tab[idx[ 5]],
-        tab[idx[ 6]],
-        tab[idx[ 7]],
-        tab[idx[ 8]],
-        tab[idx[ 9]],
-        tab[idx[10]],
-        tab[idx[11]],
-        tab[idx[12]],
-        tab[idx[13]],
-        tab[idx[14]],
-        tab[idx[15]]
-    };
-    return v_int8x16(vld1q_s8(elems));
+    int8x16_t v = vdupq_n_s8(0);
+    v = vld1q_lane_s8(tab + idx[ 0], v,  0); v = vld1q_lane_s8(tab + idx[ 1], v,  1);
+    v = vld1q_lane_s8(tab + idx[ 2], v,  2); v = vld1q_lane_s8(tab + idx[ 3], v,  3);
+    v = vld1q_lane_s8(tab + idx[ 4], v,  4); v = vld1q_lane_s8(tab + idx[ 5], v,  5);
+    v = vld1q_lane_s8(tab + idx[ 6], v,  6); v = vld1q_lane_s8(tab + idx[ 7], v,  7);
+    v = vld1q_lane_s8(tab + idx[ 8], v,  8); v = vld1q_lane_s8(tab + idx[ 9], v,  9);
+    v = vld1q_lane_s8(tab + idx[10], v, 10); v = vld1q_lane_s8(tab + idx[11], v, 11);
+    v = vld1q_lane_s8(tab + idx[12], v, 12); v = vld1q_lane_s8(tab + idx[13], v, 13);
+    v = vld1q_lane_s8(tab + idx[14], v, 14); v = vld1q_lane_s8(tab + idx[15], v, 15);
+    return v_int8x16(v);
 }
 inline v_int8x16 v_lut_pairs(const schar* tab, const int* idx)
 {
-    schar CV_DECL_ALIGNED(32) elems[16] =
-    {
-        tab[idx[0]],
-        tab[idx[0] + 1],
-        tab[idx[1]],
-        tab[idx[1] + 1],
-        tab[idx[2]],
-        tab[idx[2] + 1],
-        tab[idx[3]],
-        tab[idx[3] + 1],
-        tab[idx[4]],
-        tab[idx[4] + 1],
-        tab[idx[5]],
-        tab[idx[5] + 1],
-        tab[idx[6]],
-        tab[idx[6] + 1],
-        tab[idx[7]],
-        tab[idx[7] + 1]
-    };
-    return v_int8x16(vld1q_s8(elems));
+    typedef ushort CV_DECL_ALIGNED(1) unaligned_ushort;
+    uint16x8_t v = vdupq_n_u16(0);
+    v = vsetq_lane_u16(*(const unaligned_ushort*)(tab + idx[0]), v, 0);
+    v = vsetq_lane_u16(*(const unaligned_ushort*)(tab + idx[1]), v, 1);
+    v = vsetq_lane_u16(*(const unaligned_ushort*)(tab + idx[2]), v, 2);
+    v = vsetq_lane_u16(*(const unaligned_ushort*)(tab + idx[3]), v, 3);
+    v = vsetq_lane_u16(*(const unaligned_ushort*)(tab + idx[4]), v, 4);
+    v = vsetq_lane_u16(*(const unaligned_ushort*)(tab + idx[5]), v, 5);
+    v = vsetq_lane_u16(*(const unaligned_ushort*)(tab + idx[6]), v, 6);
+    v = vsetq_lane_u16(*(const unaligned_ushort*)(tab + idx[7]), v, 7);
+    return v_int8x16(vreinterpretq_s8_u16(v));
 }
 inline v_int8x16 v_lut_quads(const schar* tab, const int* idx)
 {
-    schar CV_DECL_ALIGNED(32) elems[16] =
-    {
-        tab[idx[0]],
-        tab[idx[0] + 1],
-        tab[idx[0] + 2],
-        tab[idx[0] + 3],
-        tab[idx[1]],
-        tab[idx[1] + 1],
-        tab[idx[1] + 2],
-        tab[idx[1] + 3],
-        tab[idx[2]],
-        tab[idx[2] + 1],
-        tab[idx[2] + 2],
-        tab[idx[2] + 3],
-        tab[idx[3]],
-        tab[idx[3] + 1],
-        tab[idx[3] + 2],
-        tab[idx[3] + 3]
-    };
-    return v_int8x16(vld1q_s8(elems));
+    typedef unsigned CV_DECL_ALIGNED(1) unaligned_unsigned;
+    uint32x4_t v = vdupq_n_u32(0);
+    v = vsetq_lane_u32(*(const unaligned_unsigned*)(tab + idx[0]), v, 0);
+    v = vsetq_lane_u32(*(const unaligned_unsigned*)(tab + idx[1]), v, 1);
+    v = vsetq_lane_u32(*(const unaligned_unsigned*)(tab + idx[2]), v, 2);
+    v = vsetq_lane_u32(*(const unaligned_unsigned*)(tab + idx[3]), v, 3);
+    return v_int8x16(vreinterpretq_s8_u32(v));
 }
 inline v_uint8x16 v_lut(const uchar* tab, const int* idx) { return v_reinterpret_as_u8(v_lut((schar*)tab, idx)); }
 inline v_uint8x16 v_lut_pairs(const uchar* tab, const int* idx) { return v_reinterpret_as_u8(v_lut_pairs((schar*)tab, idx)); }
@@ -2755,33 +2725,22 @@ inline v_int8x16 v_lut(const schar* tab, const v_uint8x16& idx)
 
 inline v_int16x8 v_lut(const short* tab, const int* idx)
 {
-    short CV_DECL_ALIGNED(32) elems[8] =
-    {
-        tab[idx[0]],
-        tab[idx[1]],
-        tab[idx[2]],
-        tab[idx[3]],
-        tab[idx[4]],
-        tab[idx[5]],
-        tab[idx[6]],
-        tab[idx[7]]
-    };
-    return v_int16x8(vld1q_s16(elems));
+    int16x8_t v = vdupq_n_s16(0);
+    v = vld1q_lane_s16(tab + idx[0], v, 0); v = vld1q_lane_s16(tab + idx[1], v, 1);
+    v = vld1q_lane_s16(tab + idx[2], v, 2); v = vld1q_lane_s16(tab + idx[3], v, 3);
+    v = vld1q_lane_s16(tab + idx[4], v, 4); v = vld1q_lane_s16(tab + idx[5], v, 5);
+    v = vld1q_lane_s16(tab + idx[6], v, 6); v = vld1q_lane_s16(tab + idx[7], v, 7);
+    return v_int16x8(v);
 }
 inline v_int16x8 v_lut_pairs(const short* tab, const int* idx)
 {
-    short CV_DECL_ALIGNED(32) elems[8] =
-    {
-        tab[idx[0]],
-        tab[idx[0] + 1],
-        tab[idx[1]],
-        tab[idx[1] + 1],
-        tab[idx[2]],
-        tab[idx[2] + 1],
-        tab[idx[3]],
-        tab[idx[3] + 1]
-    };
-    return v_int16x8(vld1q_s16(elems));
+    typedef unsigned CV_DECL_ALIGNED(1) unaligned_unsigned;
+    uint32x4_t v = vdupq_n_u32(0);
+    v = vsetq_lane_u32(*(const unaligned_unsigned*)(tab + idx[0]), v, 0);
+    v = vsetq_lane_u32(*(const unaligned_unsigned*)(tab + idx[1]), v, 1);
+    v = vsetq_lane_u32(*(const unaligned_unsigned*)(tab + idx[2]), v, 2);
+    v = vsetq_lane_u32(*(const unaligned_unsigned*)(tab + idx[3]), v, 3);
+    return v_int16x8(vreinterpretq_s16_u32(v));
 }
 inline v_int16x8 v_lut_quads(const short* tab, const int* idx)
 {
@@ -2892,6 +2851,8 @@ inline v_float32x4 v_lut_quads(const float* tab, const int* idx)
     return v_float32x4(vld1q_f32(tab + idx[0]));
 }
 
+// Four or fewer elements stay on the stack array: its stores are cheap enough to forward,
+// while a lane load per element would serialise the whole gather into one dependency chain.
 inline v_int32x4 v_lut(const int* tab, const v_int32x4& idxvec)
 {
     int CV_DECL_ALIGNED(32) elems[4] =

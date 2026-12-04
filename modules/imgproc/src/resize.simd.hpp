@@ -186,9 +186,9 @@ void resizeLinear2xRow8u(const uchar* F, const uchar* M, uchar* D, int sw, int c
 }
 
 // Nearest neighbour is a pure gather, so only targets with a gather instruction get a vector path:
-// the 256- and 512-bit ones and RVV. On 128-bit targets the vector would be assembled from the
-// same scalar loads the plain loop does.
-#if (CV_SIMD || CV_SIMD_SCALABLE) && CV_SIMD_WIDTH >= 32
+// the 256- and 512-bit ones and RVV, plus NEON, where v_lut_quads is a lane load per pixel.
+// Other 128-bit targets would assemble the vector from the same scalar loads the plain loop does.
+#if (CV_SIMD || CV_SIMD_SCALABLE) && (CV_SIMD_WIDTH >= 32 || CV_NEON)
 
 // 3-byte pixels: gather 4 bytes per pixel and drop every 4th. The vector loop stops where the
 // 4-byte load or the whole-vector store would cross the end of the row.
@@ -224,9 +224,9 @@ static void resizeNN4(const Mat& src, Mat& dst, const int* x_ofs, const int* y_o
         const int* S = (const int*)(src.data + src.step*y_ofs[y]);
         int* D = (int*)(dst.data + dst.step*y);
         int x = 0;
-        // x_ofs is in bytes; v_lut indexes 32-bit elements
+        // x_ofs is in bytes, so a whole pixel is one quad of the row's bytes
         for (; x <= width - VECSZ; x += VECSZ)
-            v_store(D + x, v_lut(S, v_shr<2>(vx_load(x_ofs + x))));
+            v_store(D + x, v_reinterpret_as_s32(vx_lut_quads((const schar*)S, x_ofs + x)));
         for (; x < width; x++)
             D[x] = S[x_ofs[x] >> 2];
     }
@@ -268,7 +268,7 @@ static void resizeNN2(const Mat& src, Mat& dst, const int* x_ofs, const int* y_o
 
 bool resizeNNVec(const Mat& src, Mat& dst, int* x_ofs, const int* y_ofs, const Range& range)
 {
-#if (CV_SIMD || CV_SIMD_SCALABLE) && CV_SIMD_WIDTH >= 32
+#if (CV_SIMD || CV_SIMD_SCALABLE) && (CV_SIMD_WIDTH >= 32 || CV_NEON)
     const size_t pix_size = src.elemSize();
     if (pix_size == 3)
     {

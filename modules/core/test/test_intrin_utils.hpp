@@ -1393,6 +1393,33 @@ template<typename R> struct TheTest
         return *this;
     }
 
+    TheTest & test_lut()
+    {
+        const int n = VTraits<R>::vlanes();
+        // v_lut_quads takes four elements per index, so the table runs one quad past the last one
+        LaneType tab[VTraits<R>::max_nlanes * 4 + 4];
+        for (int i = 0; i < n * 4 + 4; ++i)
+            tab[i] = (LaneType)(i % 100 + 1);
+
+        int idx[VTraits<R>::max_nlanes];
+        for (int i = 0; i < n; ++i)
+            idx[i] = (n - i - 1) * 4;
+
+        Data<R> resA = v_lut(tab, idx);
+        Data<R> resB = v_lut_pairs(tab, idx);
+        Data<R> resC = v_lut_quads(tab, idx);
+
+        for (int i = 0; i < n; ++i)
+        {
+            SCOPED_TRACE(cv::format("i=%d", i));
+            EXPECT_EQ(tab[idx[i]], resA[i]);
+            EXPECT_EQ(tab[idx[i / 2] + i % 2], resB[i]);
+            EXPECT_EQ(tab[idx[i / 4] + i % 4], resC[i]);
+        }
+
+        return *this;
+    }
+
     template<int s>
     TheTest & test_extract()
     {
@@ -2474,6 +2501,7 @@ void test_hal_intrin_uint8()
         .test_extract_n<0>().test_extract_n<1>()
         .test_extract_highest()
         .test_pack_triplets()
+        .test_lut()
         //.test_broadcast_element<0>().test_broadcast_element<1>()
 #if CV_SIMD_WIDTH == 32
         .test_pack<9>().test_pack<10>().test_pack<13>().test_pack<15>()
@@ -2516,6 +2544,7 @@ void test_hal_intrin_int8()
         .test_extract_n<0>().test_extract_n<1>()
         .test_extract_highest()
         .test_pack_triplets()
+        .test_lut()
         //.test_broadcast_element<0>().test_broadcast_element<1>()
         ;
 }
@@ -2555,6 +2584,7 @@ void test_hal_intrin_uint16()
         .test_extract_n<0>().test_extract_n<1>()
         .test_extract_highest()
         .test_pack_triplets()
+        .test_lut()
         //.test_broadcast_element<0>().test_broadcast_element<1>()
         ;
 }
@@ -2594,6 +2624,7 @@ void test_hal_intrin_int16()
         .test_extract_n<0>().test_extract_n<1>()
         .test_extract_highest()
         .test_pack_triplets()
+        .test_lut()
         //.test_broadcast_element<0>().test_broadcast_element<1>()
         ;
 }
