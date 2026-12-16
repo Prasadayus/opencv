@@ -790,7 +790,20 @@ void FilterEngine__apply(FilterEngine& this_, const Mat& src, Mat& dst, const Si
 
     // Tiled Fast Path for stateless parallel filters on large images.
     int nthreads = cv::getNumThreads();
-    if (this_.isStateless() && nthreads > 1 && !this_.isRowColumnSeparable() &&
+    int bufferRows = maxBufRows(this_);
+    size_t stripeBufferSize = CV_ELEM_SIZE(this_.bufType) *
+                              alignSize(src.cols, VEC_ALIGN) * bufferRows;
+    // Full-width stripes avoid repeating row-filter calls and horizontal border
+    // preparation. Each stripe must hold a whole ring buffer, and the budget is
+    // fixed so eligibility does not move with the thread count.
+    bool useStripes = this_.isSeparable() && src.rows >= nthreads * bufferRows &&
+                      stripeBufferSize <= (size_t)128 * 128;
+    // The sequential ring buffer serves an exact in-place call without a copy, which
+    // the stripe path cannot: it would clone the whole image to filter the same rows.
+    bool inplaceStripe = useStripes && src.data == dst.data &&
+                         src.step == dst.step && src.size() == dst.size();
+
+    if (this_.isStateless() && nthreads > 1 && !this_.isRowColumnSeparable() && !inplaceStripe &&
         (size_t)src.total() >= std::max((size_t)1024 * 1024, (size_t)nthreads * 64 * 1024) &&
         this_.rowBorderType == this_.columnBorderType)
     {
@@ -832,15 +845,8 @@ void FilterEngine__apply(FilterEngine& this_, const Mat& src, Mat& dst, const Si
 
         // Heuristic: Balance L2 cache locality (128) vs parallel load balancing (64).
         int tileSize = (src.total() < (size_t)nthreads * 128 * 128 * 4) ? 64 : 128;
-        int bufferRows = maxBufRows(this_);
-        size_t stripeBufferSize = CV_ELEM_SIZE(this_.bufType) *
-                                  alignSize(src.cols, VEC_ALIGN) * bufferRows;
-        if (this_.isSeparable() && src.rows >= nthreads &&
-            stripeBufferSize <= (size_t)128 * 128)
+        if (useStripes)
         {
-            // Full-width stripes avoid repeating row-filter calls and horizontal
-            // border preparation. The ring-buffer budget is fixed, so eligibility
-            // does not move with the thread count; larger buffers stay tiled.
             RowRangeFilterInvoker invoker(this_, src_copy, dst);
             parallel_for_(Range(0, dst.rows), invoker, nthreads);
             return;
