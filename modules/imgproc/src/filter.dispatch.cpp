@@ -1536,10 +1536,26 @@ void filter2D(InputArray _src, OutputArray _dst, int ddepth,
                   delta, borderType, src.isSubmatrix());
 }
 
-Mat detachOverlappedSource(const Mat& src, const Mat& dst, Size ksize, Point anchor, bool isolated)
+Mat detachOverlappedSource(const Mat& src, const Mat& dst, bool isolated)
 {
-    const bool overlap = src.data <= dst.dataend && dst.data <= src.dataend;
-    if (!overlap || src.data == dst.data)
+    if (src.data == dst.data)
+        return src;
+
+    bool overlap;
+    if (src.datastart == dst.datastart && src.step == dst.step && src.elemSize() == dst.elemSize())
+    {
+        // Two ROIs of one image both report the parent's dataend, so only the rectangles
+        // they occupy say whether they share pixels.
+        Size psz;
+        Point sofs, dofs;
+        src.locateROI(psz, sofs);
+        dst.locateROI(psz, dofs);
+        overlap = !(Rect(sofs, src.size()) & Rect(dofs, dst.size())).empty();
+    }
+    else
+        overlap = src.data < dst.dataend && dst.data < src.dataend;
+
+    if (!overlap)
         return src;
 
     Size wsz(src.cols, src.rows);
@@ -1549,13 +1565,10 @@ Mat detachOverlappedSource(const Mat& src, const Mat& dst, Size ksize, Point anc
     if (wsz == src.size())
         return src.clone();
 
-    Mat parent(wsz, src.type(),
-               (void*)(src.data - ofs.y * src.step - ofs.x * src.elemSize()), src.step);
-    const int dx1 = anchor.x, dy1 = anchor.y;
-    Mat region = parent(Rect(ofs, src.size()))
-                 .adjustROI(dy1, ksize.height - dy1 - 1, dx1, ksize.width - dx1 - 1).clone();
-    const Point origin(std::max(0, ofs.x - dx1), std::max(0, ofs.y - dy1));
-    return region(Rect(ofs - origin, src.size()));
+    // The engine resolves reflected borders against what locateROI() reports, so the copy
+    // has to report the same whole size and offset as the original.
+    Mat parent(wsz, src.type(), const_cast<uchar*>(src.datastart), src.step);
+    return parent.clone()(Rect(ofs, src.size()));
 }
 
 void sepFilter2D(InputArray _src, OutputArray _dst, int ddepth,
@@ -1581,9 +1594,7 @@ void sepFilter2D(InputArray _src, OutputArray _dst, int ddepth,
 
     // hal::sepFilter2D takes raw pointers and an accepted HAL call never reaches the
     // FilterEngine, so an overlapping source has to be detached before dispatch.
-    const Size ksz(kernelX.cols + kernelX.rows - 1, kernelY.cols + kernelY.rows - 1);
-    src = detachOverlappedSource(src, dst, ksz, normalizeAnchor(anchor, ksz),
-                                 (borderType & BORDER_ISOLATED) != 0);
+    src = detachOverlappedSource(src, dst, (borderType & BORDER_ISOLATED) != 0);
 
     Point ofs;
     Size wsz(src.cols, src.rows);
