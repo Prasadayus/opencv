@@ -1536,21 +1536,32 @@ void filter2D(InputArray _src, OutputArray _dst, int ddepth,
                   delta, borderType, src.isSubmatrix());
 }
 
-Mat detachOverlappedSource(const Mat& src, const Mat& dst, bool isolated)
+Mat detachOverlappedSource(const Mat& src, const Mat& dst, Size ksize, Point anchor, bool isolated)
 {
-    if (src.data == dst.data)
+    // locateROI() below requires a positive step, which an empty Mat does not have.
+    if (src.empty() || src.data == dst.data)
         return src;
+
+    Size wsz;
+    Point ofs;
+    src.locateROI(wsz, ofs);
+
+    // The filter samples the ROI grown by the kernel's longer arm on each side: a border
+    // pixel folds back no further than that.
+    const int mx = std::max(anchor.x, ksize.width - anchor.x - 1);
+    const int my = std::max(anchor.y, ksize.height - anchor.y - 1);
+    const Rect sampled = Rect(ofs.x - mx, ofs.y - my, src.cols + 2 * mx, src.rows + 2 * my)
+                         & Rect(Point(), wsz);
 
     bool overlap;
     if (src.datastart == dst.datastart && src.step == dst.step && src.elemSize() == dst.elemSize())
     {
-        // Two ROIs of one image both report the parent's dataend, so only the rectangles
-        // they occupy say whether they share pixels.
-        Size psz;
-        Point sofs, dofs;
-        src.locateROI(psz, sofs);
-        dst.locateROI(psz, dofs);
-        overlap = !(Rect(sofs, src.size()) & Rect(dofs, dst.size())).empty();
+        // Two ROIs of one image both report the parent's dataend, so only their rectangles
+        // say whether the sampled region reaches the destination.
+        Size dwsz;
+        Point dofs;
+        dst.locateROI(dwsz, dofs);
+        overlap = !(sampled & Rect(dofs, dst.size())).empty();
     }
     else
         overlap = src.data < dst.dataend && dst.data < src.dataend;
@@ -1558,17 +1569,16 @@ Mat detachOverlappedSource(const Mat& src, const Mat& dst, bool isolated)
     if (!overlap)
         return src;
 
-    Size wsz(src.cols, src.rows);
-    Point ofs;
-    if (!isolated)
-        src.locateROI(wsz, ofs);
-    if (wsz == src.size())
+    if (isolated || wsz == src.size())
         return src.clone();
 
-    // The engine resolves reflected borders against what locateROI() reports, so the copy
-    // has to report the same whole size and offset as the original.
+    // The engine resolves borders against what locateROI() reports, so the copy keeps the
+    // parent's size and offset. Only the sampled region is filled: every border mode the
+    // engine accepts folds back within the kernel arm, BORDER_WRAP being rejected above.
     Mat parent(wsz, src.type(), const_cast<uchar*>(src.datastart), src.step);
-    return parent.clone()(Rect(ofs, src.size()));
+    Mat copy(wsz, src.type());
+    parent(sampled).copyTo(copy(sampled));
+    return copy(Rect(ofs, src.size()));
 }
 
 void sepFilter2D(InputArray _src, OutputArray _dst, int ddepth,
@@ -1594,7 +1604,9 @@ void sepFilter2D(InputArray _src, OutputArray _dst, int ddepth,
 
     // hal::sepFilter2D takes raw pointers and an accepted HAL call never reaches the
     // FilterEngine, so an overlapping source has to be detached before dispatch.
-    src = detachOverlappedSource(src, dst, (borderType & BORDER_ISOLATED) != 0);
+    const Size ksz(kernelX.cols + kernelX.rows - 1, kernelY.cols + kernelY.rows - 1);
+    src = detachOverlappedSource(src, dst, ksz, normalizeAnchor(anchor, ksz),
+                                 (borderType & BORDER_ISOLATED) != 0);
 
     Point ofs;
     Size wsz(src.cols, src.rows);

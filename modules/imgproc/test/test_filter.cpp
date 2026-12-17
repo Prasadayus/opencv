@@ -3092,6 +3092,29 @@ INSTANTIATE_TEST_CASE_P(All, ImgProc_ParallelSeparableFilter,
     )
 );
 
+// A non-isolated ROI reads the parent's real pixels around it, so a destination that only
+// touches the source still aliases what the filter samples.
+TEST(Imgproc_ParallelFilter, destination_below_source_overlaps)
+{
+    const int w = 64, h = 32;
+    Mat parent(h * 3, w, CV_8UC1);
+    cv::theRNG().fill(parent, RNG::UNIFORM, 0, 256);
+    const Mat pristine = parent.clone();
+
+    const Rect srcROI(0, 0, w, h);
+    const Rect dstROI(0, h, w, h);
+    const Mat kernel = Mat::ones(1, 5, CV_32F) / 5.f;
+    const Point anchor(2, 2);
+
+    Mat expected;
+    sepFilter2D(pristine(srcROI), expected, -1, kernel, kernel, anchor, 0, BORDER_REPLICATE);
+
+    Mat actual = parent(dstROI);
+    sepFilter2D(parent(srcROI), actual, -1, kernel, kernel, anchor, 0, BORDER_REPLICATE);
+
+    EXPECT_EQ(0, cv::norm(expected, actual, NORM_INF));
+}
+
 typedef tuple<Size, int, int> ParallelMorphologyIterationsParams;
 typedef TestWithParam<ParallelMorphologyIterationsParams> ImgProc_ParallelMorphologyIterations;
 

@@ -423,7 +423,7 @@ void crossCorr( const Mat& src, const Mat& templ, Mat& dst,
 
 //! Returns a source disjoint from dst, keeping the parent margins locateROI() reports so border
 //! handling is unchanged. Exact aliasing is left alone: the HAL is told about it separately.
-Mat detachOverlappedSource(const Mat& src, const Mat& dst, bool isolated);
+Mat detachOverlappedSource(const Mat& src, const Mat& dst, Size ksize, Point anchor, bool isolated);
 
 }
 
