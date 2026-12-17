@@ -3036,6 +3036,10 @@ TEST_P(ImgProc_ParallelSeparableFilter, borders_and_overlap)
     const int type = get<1>(GetParam());
     const int border = get<2>(GetParam());
     const int layout = get<3>(GetParam());
+    // A threaded run takes a different arithmetic path than a sequential one, so float
+    // results agree to a rounding step rather than bit for bit.
+    const int depth = CV_MAT_DEPTH(type);
+    const double tolerance = depth == CV_32F ? 1e-4 : depth == CV_64F ? 1e-12 : 0.0;
     // Uneven row counts exercise partial parallel ranges and non-centred anchors.
     const Rect srcROI(3, 5, size.width, size.height);
     const Rect dstROI = layout == 2 ? Rect(6, 9, size.width, size.height) : srcROI;
@@ -3071,8 +3075,8 @@ TEST_P(ImgProc_ParallelSeparableFilter, borders_and_overlap)
             else
                 sepFilter2D(src, dst, -1, kx, ky, anchor, 0, border);
         }
-        EXPECT_EQ(0, cv::norm(referenceDst, parallelDst, NORM_INF)) << "operation=" << op;
-        EXPECT_EQ(0, cv::norm(referenceParent, parallelParent, NORM_INF)) << "operation=" << op;
+        EXPECT_LE(cv::norm(referenceDst, parallelDst, NORM_INF), tolerance) << "operation=" << op;
+        EXPECT_LE(cv::norm(referenceParent, parallelParent, NORM_INF), tolerance) << "operation=" << op;
     }
 }
 
