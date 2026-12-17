@@ -3094,7 +3094,7 @@ INSTANTIATE_TEST_CASE_P(All, ImgProc_ParallelSeparableFilter,
 
 // A non-isolated ROI reads the parent's real pixels around it, so a destination that only
 // touches the source still aliases what the filter samples.
-TEST(Imgproc_ParallelFilter, destination_below_source_overlaps)
+TEST(ImgProc_ParallelFilter, destination_below_source_overlaps)
 {
     const int w = 64, h = 32;
     Mat parent(h * 3, w, CV_8UC1);

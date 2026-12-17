@@ -1564,7 +1564,9 @@ Mat detachOverlappedSource(const Mat& src, const Mat& dst, Size ksize, Point anc
         overlap = !(sampled & Rect(dofs, dst.size())).empty();
     }
     else
-        overlap = src.data < dst.dataend && dst.data < src.dataend;
+        // Not views of one grid, so the rectangles are not comparable: fall back to the
+        // whole extents, which never misses a shared byte.
+        overlap = src.datastart < dst.dataend && dst.datastart < src.dataend;
 
     if (!overlap)
         return src;
