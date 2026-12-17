@@ -1574,13 +1574,11 @@ Mat detachOverlappedSource(const Mat& src, const Mat& dst, Size ksize, Point anc
     if (isolated || wsz == src.size())
         return src.clone();
 
-    // The engine resolves borders against what locateROI() reports, so the copy keeps the
-    // parent's size and offset. Only the sampled region is filled: every border mode the
-    // engine accepts folds back within the kernel arm, BORDER_WRAP being rejected above.
+    // The copy stands in for the parent everywhere: the engine resolves borders against
+    // what locateROI() reports, and a HAL derives its readable margins from the same
+    // numbers, so every pixel they describe has to be real.
     Mat parent(wsz, src.type(), const_cast<uchar*>(src.datastart), src.step);
-    Mat copy(wsz, src.type());
-    parent(sampled).copyTo(copy(sampled));
-    return copy(Rect(ofs, src.size()));
+    return parent.clone()(Rect(ofs, src.size()));
 }
 
 void sepFilter2D(InputArray _src, OutputArray _dst, int ddepth,
